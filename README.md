@@ -69,27 +69,45 @@ Without keys, OpenAlex and Semantic Scholar are often rate limited. Set these en
 
 ### Google Scholar access
 
-Google Scholar has no public API. The client already sends a complete, current
-browser User-Agent (with matching client-hint headers), warms up on the Scholar
-home page for session/consent cookies, and makes otherwise valid requests.
+Google Scholar has no public API and gates searches behind a BotGuard
+JavaScript challenge (`/sgsync`, the `sg_fe=scife` interstitial), escalating to
+a CAPTCHA (`/sorry`) on IP reputation. Plain HTTP requests cannot pass it, so
+the searcher works in two stages:
 
-That is still not enough once Google flags your IP: it then challenges **every**
-search with a JavaScript interstitial (`/sgsync`, the "scife" page) or a CAPTCHA
-(`/sorry`), served on IP reputation rather than on how the request looks — so no
-User-Agent or header change bypasses it, and the search returns a tool error.
-This is common on datacenter, VPN, and shared/office IPs.
+1. **HTTP first.** It sends a complete, current browser User-Agent with matching
+   client-hint headers, warms up on the home page for session/consent cookies,
+   and makes otherwise valid requests. This works from IPs Google trusts.
+2. **Stealth browser fallback.** When Google challenges the request, it drives a
+   real Chrome via Playwright with the automation fingerprints hidden
+   (`navigator.webdriver`, the `AutomationControlled` flag, the
+   `--enable-automation` switch), which clears the `scife` challenge on its own
+   on a residential IP. If a CAPTCHA appears anyway, the window is **visible so
+   you can solve it** — the search then continues, and the solved session is
+   saved to a dedicated Chrome profile and reused by later searches.
 
-To search from a flagged network, route Scholar through a residential or
-rotating proxy:
+Install the browser engine (uses your installed Google Chrome):
+
+```bash
+pip install 'paper-search-mcp[browser]'
+# or, if Chrome is not installed:
+playwright install chromium
+```
+
+Configuration (all optional):
 
 | Variable | Effect |
 |----------|--------|
-| `GOOGLE_SCHOLAR_PROXY` | `http(s)://` or `socks5://` proxy URL used only for Google Scholar. |
+| `GOOGLE_SCHOLAR_BROWSER` | `auto` (default: HTTP, browser only when blocked), `always` (skip HTTP), or `never` (HTTP only, error when blocked). |
+| `GOOGLE_SCHOLAR_BROWSER_HEADLESS` | `1` to run the browser headless (Google often detects headless; a CAPTCHA then cannot be solved). |
+| `GOOGLE_SCHOLAR_CAPTCHA_TIMEOUT` | Seconds to wait for you to solve a CAPTCHA (default `180`). |
+| `GOOGLE_SCHOLAR_PROFILE_DIR` | Chrome profile directory for the persistent session (default `~/.cache/paper-search-mcp/scholar-chrome`). |
+| `GOOGLE_SCHOLAR_PROXY` | `http(s)://` or `socks5://` proxy URL used only for Google Scholar (for a residential/rotating proxy). |
 
-`requests` also honors the standard `HTTP_PROXY` / `HTTPS_PROXY` variables.
-(`socks5://` proxies additionally require the `PySocks` package.) The other
-sources — OpenAlex, Semantic Scholar, CrossRef, arXiv, PubMed — are not
-IP-gated this way and need no proxy.
+`requests` also honors the standard `HTTP_PROXY` / `HTTPS_PROXY` variables
+(`socks5://` additionally needs `PySocks`). The browser is headed by default and
+needs a desktop session; on a headless server, use `GOOGLE_SCHOLAR_PROXY` with a
+residential proxy instead. The other sources — OpenAlex, Semantic Scholar,
+CrossRef, arXiv, PubMed — are not IP-gated this way and need neither.
 
 ### Errors
 

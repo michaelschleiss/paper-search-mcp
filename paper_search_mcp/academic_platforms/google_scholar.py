@@ -8,6 +8,7 @@ import random
 from urllib.parse import urlparse
 from ..errors import SourceError, parse_items, request
 from ..paper import Paper
+from . import _scholar_browser
 import logging
 
 logger = logging.getLogger(__name__)
@@ -224,8 +225,12 @@ class GoogleScholarSearcher(PaperSource):
             if not title_elem or not info_elem:
                 return None
 
-            # Process title and URL
-            title = title_elem.get_text(strip=True).replace('[PDF]', '').replace('[HTML]', '')
+            # Process title and URL. Scholar wraps matched query terms in <b>,
+            # so strip=True would drop the spaces between text nodes and fuse
+            # words ("Transformer in Transformer" -> "Transformerintransformer").
+            # Keep the node spacing, then collapse runs of whitespace.
+            title = title_elem.get_text().replace('[PDF]', '').replace('[HTML]', '')
+            title = ' '.join(title.split())
             link = title_elem.find('a', href=True)
             url = link['href'] if link else ''
 
@@ -265,17 +270,60 @@ class GoogleScholarSearcher(PaperSource):
             logger.warning(f"Failed to parse paper: {e}")
             return None
 
-    # Advice shown when Google serves a challenge instead of results.
+    # Advice shown when Google serves a challenge that nothing here can clear.
     _BLOCK_HINT = (
-        "this is served on IP reputation, not request shape; route the session "
-        "through a residential/rotating proxy via GOOGLE_SCHOLAR_PROXY"
+        "Google gates searches behind a JavaScript/CAPTCHA challenge served on "
+        "IP reputation. Install the browser engine to solve it "
+        "(pip install 'paper-search-mcp[browser]', with Google Chrome), and/or "
+        "route through a residential proxy via GOOGLE_SCHOLAR_PROXY"
     )
 
-    def _fetch_results(self, params: dict) -> list:
-        """Fetch one result page and return its result elements.
+    def _build_params(self, query: str, start: int,
+                      date_from: Optional[str], date_to: Optional[str]) -> dict:
+        """Build the Scholar query parameters for one result page."""
+        params = {
+            'q': query,
+            'start': start,
+            'hl': 'en',
+            'as_sdt': '0,5',  # Include articles and citations
+        }
+        # Year filters (Scholar uses only the year from a YYYY-MM-DD date).
+        if date_from:
+            try:
+                params['as_ylo'] = int(date_from.split('-')[0])
+            except (ValueError, IndexError):
+                logger.warning(f"Invalid date_from format: {date_from}")
+        if date_to:
+            try:
+                params['as_yhi'] = int(date_to.split('-')[0])
+            except (ValueError, IndexError):
+                logger.warning(f"Invalid date_to format: {date_to}")
+        return params
 
-        Google Scholar answers blocked clients with HTTP 200 and a verification
-        or CAPTCHA page, which must not be mistaken for an empty result.
+    @staticmethod
+    def _classify(soup, final_url: str) -> str:
+        """Classify a fetched page as 'results', 'empty', or 'blocked'.
+
+        A challenge never reaches scholar.google.com/scholar: it lands on the
+        "scife" interstitial (/sgsync) or the CAPTCHA (/sorry). A real result
+        page, even an empty one, carries the gs_res_ccl results container.
+        """
+        if soup.find_all('div', class_='gs_ri'):
+            return 'results'
+        path = urlparse(final_url).path
+        if path.startswith('/sorry') or 'sgsync' in final_url:
+            return 'blocked'
+        if (path != '/scholar'
+                or soup.find(id='gs_captcha_ccl')
+                or not soup.find(id='gs_res_ccl')):
+            return 'blocked'
+        return 'empty'
+
+    def _fetch_results(self, params: dict) -> list:
+        """Fetch one result page via plain HTTP and return its result elements.
+
+        Raises SourceError if Google answers with a challenge rather than a
+        real (possibly empty) result page.
         """
         # A browser reaches the search from the Scholar home page; mirror that.
         response = request(
@@ -286,44 +334,66 @@ class GoogleScholarSearcher(PaperSource):
             },
         )
         soup = BeautifulSoup(response.text, 'html.parser')
-        results = soup.find_all('div', class_='gs_ri')
-        if results:
-            return results
-
-        # A challenge redirects away from scholar.google.com/scholar: the
-        # "scife" JavaScript interstitial (/sgsync) or the CAPTCHA (/sorry).
-        path = urlparse(response.url).path
-        if path.startswith('/sorry') or 'sgsync' in response.url:
-            raise SourceError(
-                'Google Scholar',
-                f'blocked by a JavaScript/CAPTCHA challenge ({path}); {self._BLOCK_HINT}'
-            )
-        # A real result page, even an empty one, has the results container.
-        if (path != '/scholar'
-                or soup.find(id='gs_captcha_ccl')
-                or not soup.find(id='gs_res_ccl')):
-            raise SourceError(
-                'Google Scholar',
-                'blocked: got a verification, CAPTCHA or unrecognised page '
-                f'instead of results; {self._BLOCK_HINT}'
-            )
-        return []
+        kind = self._classify(soup, response.url)
+        if kind == 'results':
+            return soup.find_all('div', class_='gs_ri')
+        if kind == 'empty':
+            return []
+        raise SourceError(
+            'Google Scholar',
+            f'blocked by a JavaScript/CAPTCHA challenge; {self._BLOCK_HINT}'
+        )
 
     def search(self, query: str, max_results: int = 10, date_from: str = None, date_to: str = None) -> List[Paper]:
-        """
-        Search Google Scholar with custom parameters
+        """Search Google Scholar.
+
+        Tries plain HTTP first. When Google answers with its JavaScript/CAPTCHA
+        challenge, falls back to a stealth browser engine that runs the
+        challenge and, if a CAPTCHA appears, opens a visible window for the user
+        to solve it (the solved session is then reused). Set the environment
+        variable GOOGLE_SCHOLAR_BROWSER to control this:
+
+            auto    (default) HTTP first, browser only when blocked
+            always  skip HTTP and always use the browser
+            never   HTTP only; raise SourceError when blocked
 
         Args:
-            query: Search query string
-            max_results: Maximum number of papers to return
-            date_from: Start date in YYYY-MM-DD format (only year is used)
-            date_to: End date in YYYY-MM-DD format (only year is used)
+            query: Search query string.
+            max_results: Maximum number of papers to return.
+            date_from: Start date in YYYY-MM-DD format (only the year is used).
+            date_to: End date in YYYY-MM-DD format (only the year is used).
 
         Raises:
-            SourceError: If the first result page could not be fetched. A failure
-                on a later page returns the papers collected so far.
+            SourceError: If results could not be fetched by any enabled path.
         """
-        papers = []
+        mode = (os.getenv('GOOGLE_SCHOLAR_BROWSER', 'auto') or 'auto').strip().lower()
+
+        if mode == 'always':
+            return self._search_via_browser(query, max_results, date_from, date_to)
+
+        try:
+            return self._search_via_requests(query, max_results, date_from, date_to)
+        except SourceError as e:
+            if mode == 'never':
+                raise
+            if not _scholar_browser.is_available():
+                raise SourceError(
+                    'Google Scholar',
+                    f'{e} (the browser engine is not installed)'
+                ) from None
+            logger.info(
+                "Google Scholar: HTTP blocked, falling back to the browser engine"
+            )
+            return self._search_via_browser(query, max_results, date_from, date_to)
+
+    def _search_via_requests(self, query: str, max_results: int,
+                             date_from: Optional[str], date_to: Optional[str]) -> List[Paper]:
+        """Paginate the search over plain HTTP.
+
+        Raises SourceError if the first page is blocked; a failure on a later
+        page returns the papers collected so far.
+        """
+        papers: List[Paper] = []
         start = 0
         results_per_page = min(10, max_results)
 
@@ -332,44 +402,76 @@ class GoogleScholarSearcher(PaperSource):
 
         while len(papers) < max_results:
             try:
-                # Construct search parameters
-                params = {
-                    'q': query,
-                    'start': start,
-                    'hl': 'en',
-                    'as_sdt': '0,5'  # Include articles and citations
-                }
-
-                # Add year filters if provided (extract year from YYYY-MM-DD format)
-                if date_from:
-                    try:
-                        year_from = int(date_from.split('-')[0])
-                        params['as_ylo'] = year_from
-                    except (ValueError, IndexError):
-                        logger.warning(f"Invalid date_from format: {date_from}")
-
-                if date_to:
-                    try:
-                        year_to = int(date_to.split('-')[0])
-                        params['as_yhi'] = year_to
-                    except (ValueError, IndexError):
-                        logger.warning(f"Invalid date_to format: {date_to}")
-
-                # Make request with random delay
-                time.sleep(random.uniform(1.0, 3.0))
+                params = self._build_params(query, start, date_from, date_to)
+                time.sleep(random.uniform(1.0, 3.0))  # random delay
                 results = self._fetch_results(params)
                 if not results:
                     break
-
                 papers.extend(
                     parse_items('Google Scholar', results, self._parse_paper)
                 )
                 start += results_per_page
-
             except SourceError as e:
                 if not papers:
                     raise
                 logger.warning(f"Returning partial results: {e}")
+                break
+
+        return papers[:max_results]
+
+    def _search_via_browser(self, query: str, max_results: int,
+                            date_from: Optional[str], date_to: Optional[str]) -> List[Paper]:
+        """Paginate the search by driving a stealth Chrome.
+
+        The browser runs Google's JavaScript challenge and surfaces a CAPTCHA
+        for the user when needed. Playwright's sync API cannot run inside an
+        asyncio event loop (which the MCP server uses), so the browser work runs
+        on a dedicated worker thread.
+        """
+        import concurrent.futures as cf
+        import math
+
+        n_pages = max(1, math.ceil(max_results / 10))
+        page_params = [
+            self._build_params(query, i * 10, date_from, date_to)
+            for i in range(n_pages)
+        ]
+        captcha_timeout = float(os.getenv('GOOGLE_SCHOLAR_CAPTCHA_TIMEOUT', '180'))
+        headless = os.getenv('GOOGLE_SCHOLAR_BROWSER_HEADLESS', '').strip().lower() \
+            in ('1', 'true', 'yes')
+
+        def run():
+            return _scholar_browser.fetch_pages(
+                self.SCHOLAR_URL, self.HOME_URL, page_params,
+                headless=headless, captcha_timeout=captcha_timeout,
+            )
+
+        try:
+            with cf.ThreadPoolExecutor(max_workers=1) as ex:
+                html_pages = ex.submit(run).result()
+        except _scholar_browser.BrowserUnavailable as e:
+            raise SourceError('Google Scholar', str(e)) from None
+        except TimeoutError as e:
+            raise SourceError('Google Scholar', str(e)) from None
+
+        papers: List[Paper] = []
+        for html in html_pages:
+            soup = BeautifulSoup(html, 'html.parser')
+            kind = self._classify(soup, self.SCHOLAR_URL)
+            if kind == 'blocked':
+                if not papers:
+                    raise SourceError(
+                        'Google Scholar',
+                        f'still blocked after the browser attempt; {self._BLOCK_HINT}'
+                    )
+                break
+            page_results = soup.find_all('div', class_='gs_ri')
+            if not page_results:
+                break  # a genuine empty page ends pagination
+            papers.extend(
+                parse_items('Google Scholar', page_results, self._parse_paper)
+            )
+            if len(papers) >= max_results:
                 break
 
         return papers[:max_results]

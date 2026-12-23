@@ -85,6 +85,18 @@ EMPTY = {
 
 
 class TestSearchErrors(unittest.TestCase):
+    def setUp(self):
+        # These tests mock HTTP; keep Google Scholar on the HTTP path so a
+        # mocked block does not launch the real stealth browser engine.
+        self._prev_browser = os.environ.get("GOOGLE_SCHOLAR_BROWSER")
+        os.environ["GOOGLE_SCHOLAR_BROWSER"] = "never"
+
+    def tearDown(self):
+        if self._prev_browser is None:
+            os.environ.pop("GOOGLE_SCHOLAR_BROWSER", None)
+        else:
+            os.environ["GOOGLE_SCHOLAR_BROWSER"] = self._prev_browser
+
     def assert_fails(self, search, source, expected):
         with self.assertRaises(SourceError) as context:
             search()
