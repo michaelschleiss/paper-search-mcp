@@ -14,7 +14,6 @@ from paper_search_mcp.academic_platforms.biorxiv import BioRxivSearcher
 from paper_search_mcp.academic_platforms.crossref import CrossRefSearcher
 from paper_search_mcp.academic_platforms.google_scholar import GoogleScholarSearcher
 from paper_search_mcp.academic_platforms.iacr import IACRSearcher
-from paper_search_mcp.academic_platforms.medrxiv import MedRxivSearcher
 from paper_search_mcp.academic_platforms.openalex import OpenAlexSearcher
 from paper_search_mcp.academic_platforms.pubmed import PubMedSearcher
 from paper_search_mcp.academic_platforms.semantic import SemanticSearcher
@@ -65,7 +64,6 @@ SEARCHES = {
     "arXiv": lambda: ArxivSearcher().search("x"),
     "PubMed": lambda: PubMedSearcher().search("x"),
     "bioRxiv": lambda: BioRxivSearcher().search("x"),
-    "medRxiv": lambda: MedRxivSearcher().search("x"),
     "Google Scholar": lambda: GoogleScholarSearcher().search("x"),
     "IACR": lambda: IACRSearcher().search("x"),
     "Semantic Scholar": lambda: SemanticSearcher().search("x"),
@@ -78,7 +76,6 @@ EMPTY = {
     "arXiv": [response(body=ATOM.format(""))],
     "PubMed": [response(body="<eSearchResult><Count>0</Count><IdList/></eSearchResult>")],
     "bioRxiv": [response(body='{"messages":[{"status":"no posts found"}],"collection":[]}')],
-    "medRxiv": [response(body='{"messages":[{"status":"no posts found"}],"collection":[]}')],
     "Google Scholar": [response(body='<div id="gs_res_ccl"></div>', url=SCHOLAR_URL)],
     "IACR": [response(body="<main>No results</main>")],
     "Semantic Scholar": [response(body='{"total":0,"offset":0}')],

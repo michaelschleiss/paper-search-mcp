@@ -2,13 +2,19 @@ import unittest
 import os
 import requests
 from paper_search_mcp.academic_platforms.google_scholar import GoogleScholarSearcher
+from paper_search_mcp.errors import SourceError
 
 def check_scholar_accessible():
-    """检查 Google Scholar 是否可访问"""
+    """Return True only if the Scholar home page responds.
+
+    This checks reachability, not whether searches succeed: Google challenges
+    searches on IP reputation even when the home page loads, so test_search
+    handles that block separately.
+    """
     try:
         response = requests.get("https://scholar.google.com", timeout=5)
         return response.status_code == 200
-    except:
+    except requests.RequestException:
         return False
 
 class TestGoogleScholarSearcher(unittest.TestCase):
@@ -24,8 +30,14 @@ class TestGoogleScholarSearcher(unittest.TestCase):
     def test_search(self):
         if not self.scholar_accessible:
             self.skipTest("Google Scholar is not accessible")
-            
-        papers = self.searcher.search("machine learning", max_results=5)
+
+        try:
+            papers = self.searcher.search("machine learning", max_results=5)
+        except SourceError as e:
+            # A JavaScript/CAPTCHA challenge is an environmental IP-level block,
+            # not a code defect. Skip rather than fail; set GOOGLE_SCHOLAR_PROXY
+            # to run this test from a flagged network.
+            self.skipTest(f"Google Scholar blocked this network: {e}")
         print(f"\nFound {len(papers)} papers for query 'machine learning':")
         for i, paper in enumerate(papers, 1):
             print(f"\n{i}. {paper.title}")

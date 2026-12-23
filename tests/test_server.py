@@ -12,7 +12,7 @@ class TestPaperSearchServer(unittest.TestCase):
         self.assertEqual(len(result), 10, "Should return exactly 10 results")
         for paper in result:
             self.assertIn('title', paper, "Each result should contain a title")
-            self.assertIn('paper_id', paper, "Each result should contain a paper_id")
+            self.assertIn('id', paper, "Each result should contain an id")
 
     def test_download_arxiv_from_search(self):
         """Test downloading 10 arXiv papers based on search results."""
@@ -26,8 +26,8 @@ class TestPaperSearchServer(unittest.TestCase):
 
         # 下载每个搜索结果的 PDF
         for paper in search_results:
-            paper_id = paper['paper_id']
-            result = asyncio.run(server.download_arxiv(paper_id, save_path))
+            paper_id = paper['id']
+            result = asyncio.run(server.download_paper(paper_id, 'arxiv', save_path))
             self.assertIsInstance(result, str, f"Result for {paper_id} should be a file path")
             self.assertTrue(result.endswith(".pdf"), f"Result for {paper_id} should be a PDF file path")
             self.assertTrue(os.path.exists(result), f"PDF file for {paper_id} should exist on disk")

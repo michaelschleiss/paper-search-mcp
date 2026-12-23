@@ -33,7 +33,7 @@ A Model Context Protocol (MCP) server for searching and downloading academic pap
 
 ## Features
 
-- **Multi-Source Support**: Search and download papers from arXiv, PubMed, bioRxiv, medRxiv, Google Scholar, IACR ePrint Archive, Semantic Scholar, CrossRef, and OpenAlex.
+- **Multi-Source Support**: Search and download papers from arXiv, PubMed, bioRxiv, Google Scholar, IACR ePrint Archive, Semantic Scholar, CrossRef, and OpenAlex.
 - **Date Filtering**: All sources support `date_from` and `date_to` parameters (YYYY-MM-DD format) to filter papers by publication date.
 - **Citation Counts**: OpenAlex, Semantic Scholar, CrossRef, and Google Scholar include citation counts in search results.
 - **Citation Graph**: OpenAlex tools to explore references (papers a work cites) and citations (papers citing a work), sorted by impact.
@@ -66,6 +66,30 @@ Without keys, OpenAlex and Semantic Scholar are often rate limited. Set these en
 |----------|--------|
 | `OPENALEX_API_KEY` | OpenAlex |
 | `SEMANTIC_SCHOLAR_API_KEY` | Semantic Scholar |
+
+### Google Scholar access
+
+Google Scholar has no public API. The client already sends a complete, current
+browser User-Agent (with matching client-hint headers), warms up on the Scholar
+home page for session/consent cookies, and makes otherwise valid requests.
+
+That is still not enough once Google flags your IP: it then challenges **every**
+search with a JavaScript interstitial (`/sgsync`, the "scife" page) or a CAPTCHA
+(`/sorry`), served on IP reputation rather than on how the request looks — so no
+User-Agent or header change bypasses it, and the search returns a tool error.
+This is common on datacenter, VPN, and shared/office IPs.
+
+To search from a flagged network, route Scholar through a residential or
+rotating proxy:
+
+| Variable | Effect |
+|----------|--------|
+| `GOOGLE_SCHOLAR_PROXY` | `http(s)://` or `socks5://` proxy URL used only for Google Scholar. |
+
+`requests` also honors the standard `HTTP_PROXY` / `HTTPS_PROXY` variables.
+(`socks5://` proxies additionally require the `PySocks` package.) The other
+sources — OpenAlex, Semantic Scholar, CrossRef, arXiv, PubMed — are not
+IP-gated this way and need no proxy.
 
 ### Errors
 
@@ -185,7 +209,6 @@ We welcome contributions! Here's how to get started:
 - [√] arXiv
 - [√] PubMed
 - [√] bioRxiv
-- [√] medRxiv
 - [√] Google Scholar
 - [√] IACR ePrint Archive
 - [√] Semantic Scholar

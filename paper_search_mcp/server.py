@@ -5,7 +5,6 @@ from mcp.server.fastmcp import FastMCP
 from .academic_platforms.arxiv import ArxivSearcher
 from .academic_platforms.pubmed import PubMedSearcher
 from .academic_platforms.biorxiv import BioRxivSearcher
-from .academic_platforms.medrxiv import MedRxivSearcher
 from .academic_platforms.google_scholar import GoogleScholarSearcher
 from .academic_platforms.iacr import IACRSearcher
 from .academic_platforms.semantic import SemanticSearcher
@@ -23,7 +22,6 @@ mcp = FastMCP("paper_search_server")
 arxiv_searcher = ArxivSearcher()
 pubmed_searcher = PubMedSearcher()
 biorxiv_searcher = BioRxivSearcher()
-medrxiv_searcher = MedRxivSearcher()
 google_scholar_searcher = GoogleScholarSearcher()
 iacr_searcher = IACRSearcher()
 semantic_searcher = SemanticSearcher()
@@ -108,26 +106,6 @@ async def search_biorxiv(
 
 
 @mcp.tool()
-async def search_medrxiv(
-    query: str, max_results: int = 10, abstract_limit: int = 200,
-    date_from: Optional[str] = None, date_to: Optional[str] = None
-) -> List[Dict]:
-    """Search academic papers from medRxiv.
-
-    Args:
-        query: Search query string (e.g., 'machine learning').
-        max_results: Maximum number of papers to return (default: 10).
-        abstract_limit: Max chars for abstract (0=omit, -1=full, default: 200).
-        date_from: Start date YYYY-MM-DD (e.g., '2024-01-01').
-        date_to: End date YYYY-MM-DD (e.g., '2024-12-31').
-    Returns:
-        List of paper metadata in dictionary format.
-    """
-    papers = medrxiv_searcher.search(query, max_results, date_from=date_from, date_to=date_to)
-    return [p.to_dict(abstract_limit=abstract_limit) for p in papers] if papers else []
-
-
-@mcp.tool()
 async def search_google_scholar(
     query: str, max_results: int = 10, abstract_limit: int = 200,
     date_from: Optional[str] = None, date_to: Optional[str] = None
@@ -174,7 +152,6 @@ SEARCHERS = {
     'arxiv': arxiv_searcher,
     'pubmed': pubmed_searcher,
     'biorxiv': biorxiv_searcher,
-    'medrxiv': medrxiv_searcher,
     'iacr': iacr_searcher,
     'semantic': semantic_searcher,
     'crossref': crossref_searcher,
@@ -188,7 +165,7 @@ async def download_paper(paper_id: str, source: str, save_path: str = "./downloa
 
     Args:
         paper_id: Paper identifier (format depends on source).
-        source: Source platform (arxiv, pubmed, biorxiv, medrxiv, iacr, semantic, crossref, openalex).
+        source: Source platform (arxiv, pubmed, biorxiv, iacr, semantic, crossref, openalex).
         save_path: Directory to save the PDF (default: './downloads').
     Returns:
         Path to the downloaded PDF file, or error message.
@@ -212,7 +189,7 @@ async def read_paper(paper_id: str, source: str, save_path: str = "./downloads")
 
     Args:
         paper_id: Paper identifier (format depends on source).
-        source: Source platform (arxiv, pubmed, biorxiv, medrxiv, iacr, semantic, crossref, openalex).
+        source: Source platform (arxiv, pubmed, biorxiv, iacr, semantic, crossref, openalex).
         save_path: Directory where the PDF is/will be saved (default: './downloads').
     Returns:
         str: The extracted text content of the paper, or error message.
