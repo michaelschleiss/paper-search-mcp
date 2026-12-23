@@ -4,6 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 import time
 import random
+from ..errors import SourceError, parse_items, request
 from ..paper import Paper
 import logging
 from PyPDF2 import PdfReader
@@ -76,7 +77,11 @@ class IACRSearcher(PaperSource):
             if fetch_details:
                 # Fetch detailed information for this paper
                 logger.info(f"Fetching detailed info for paper {paper_id}")
-                detailed_paper = self.get_paper_details(paper_id)
+                try:
+                    detailed_paper = self.get_paper_details(paper_id)
+                except SourceError as e:
+                    logger.warning(str(e))
+                    detailed_paper = None
                 if detailed_paper:
                     return detailed_paper
                 else:
@@ -198,6 +203,9 @@ class IACRSearcher(PaperSource):
 
         Returns:
             List[Paper]: List of paper objects
+
+        Raises:
+            SourceError: If IACR ePrint could not be queried
         """
         papers = []
 
@@ -206,48 +214,45 @@ class IACRSearcher(PaperSource):
         date_to_dt = self._parse_date_filter(date_to)
         has_date_filter = date_from_dt is not None or date_to_dt is not None
 
-        try:
-            # Construct search parameters
-            params = {"q": query}
+        # Construct search parameters
+        params = {"q": query}
 
-            # Make request
-            response = self.session.get(self.IACR_SEARCH_URL, params=params)
+        response = request("IACR", self.session.get, self.IACR_SEARCH_URL, params=params)
 
-            if response.status_code != 200:
-                logger.error(f"IACR search failed with status {response.status_code}")
-                return papers
+        # Parse results
+        soup = BeautifulSoup(response.text, "html.parser")
 
-            # Parse results
-            soup = BeautifulSoup(response.text, "html.parser")
+        # Find all paper entries - they are divs with class "mb-4"
+        results = [
+            div for div in soup.find_all("div", class_="mb-4")
+            if div.find("a", class_="paperlink")
+        ]
 
-            # Find all paper entries - they are divs with class "mb-4"
-            results = soup.find_all("div", class_="mb-4")
+        if not results:
+            if "No results" not in soup.get_text():
+                raise SourceError("IACR", "unrecognised search page (blocked or layout changed)")
+            return papers
 
-            if not results:
-                logger.info("No results found for the query")
-                return papers
+        # Process each result
+        # When date filtering is active, we may need to process more results
+        # to find enough papers within the date range
+        parsed_any = False
+        for i, item in enumerate(results):
+            if len(papers) >= max_results:
+                break
 
-            # Process each result
-            # When date filtering is active, we may need to process more results
-            # to find enough papers within the date range
-            for i, item in enumerate(results):
-                if len(papers) >= max_results:
-                    break
+            logger.info(f"Processing paper {i+1}/{len(results)}")
+            paper = self._parse_paper(item, fetch_details=fetch_details)
+            if paper:
+                parsed_any = True
+                # Apply date filter if specified
+                if not has_date_filter or self._is_within_date_range(paper, date_from_dt, date_to_dt):
+                    papers.append(paper)
+                else:
+                    logger.debug(f"Paper {paper.paper_id} excluded by date filter")
 
-                logger.info(f"Processing paper {i+1}/{len(results)}")
-                paper = self._parse_paper(item, fetch_details=fetch_details)
-                if paper:
-                    # Apply date filter if specified
-                    if has_date_filter:
-                        if self._is_within_date_range(paper, date_from_dt, date_to_dt):
-                            papers.append(paper)
-                        else:
-                            logger.debug(f"Paper {paper.paper_id} excluded by date filter")
-                    else:
-                        papers.append(paper)
-
-        except Exception as e:
-            logger.error(f"IACR search error: {e}")
+        if max_results > 0 and not parsed_any:
+            raise SourceError("IACR", f"could not parse any of {len(results)} results")
 
         return papers[:max_results]
 
@@ -265,17 +270,15 @@ class IACRSearcher(PaperSource):
         try:
             pdf_url = f"{self.IACR_BASE_URL}/{paper_id}.pdf"
 
-            response = self.session.get(pdf_url)
+            response = request("IACR", self.session.get, pdf_url, timeout=60)
+            os.makedirs(save_path, exist_ok=True)
+            filename = f"{save_path}/iacr_{paper_id.replace('/', '_')}.pdf"
+            with open(filename, "wb") as f:
+                f.write(response.content)
+            return filename
 
-            if response.status_code == 200:
-                os.makedirs(save_path, exist_ok=True)
-                filename = f"{save_path}/iacr_{paper_id.replace('/', '_')}.pdf"
-                with open(filename, "wb") as f:
-                    f.write(response.content)
-                return filename
-            else:
-                return f"Failed to download PDF: HTTP {response.status_code}"
-
+        except SourceError:
+            raise
         except Exception as e:
             logger.error(f"PDF download error: {e}")
             return f"Error downloading PDF: {e}"
@@ -300,8 +303,7 @@ class IACRSearcher(PaperSource):
                 return f"Error: Could not find PDF URL for paper {paper_id}"
 
             # Download the PDF
-            pdf_response = requests.get(paper.pdf_url, timeout=30)
-            pdf_response.raise_for_status()
+            pdf_response = request("IACR", requests.get, paper.pdf_url)
 
             # Create download directory if it doesn't exist
             os.makedirs(save_path, exist_ok=True)
@@ -331,9 +333,8 @@ class IACRSearcher(PaperSource):
 
             return metadata + text.strip()
 
-        except requests.RequestException as e:
-            logger.error(f"Error downloading PDF: {e}")
-            return f"Error downloading PDF: {e}"
+        except SourceError:
+            raise
         except Exception as e:
             logger.error(f"Read paper error: {e}")
             return f"Error reading paper: {e}"
@@ -346,131 +347,129 @@ class IACRSearcher(PaperSource):
             paper_id: IACR paper ID (e.g., "2009/101") or full URL
 
         Returns:
-            Paper: Detailed paper object with full metadata
+            Paper: Detailed paper object with full metadata, or None if unknown
+
+        Raises:
+            SourceError: If IACR ePrint could not be queried
         """
-        try:
-            # Handle both paper ID and full URL
-            if paper_id.startswith("http"):
-                paper_url = paper_id
-                # Extract paper ID from URL
-                parts = paper_url.split("/")
-                if len(parts) >= 2:
-                    paper_id = f"{parts[-2]}/{parts[-1]}"
-            else:
-                paper_url = f"{self.IACR_BASE_URL}/{paper_id}"
+        # Handle both paper ID and full URL
+        if paper_id.startswith("http"):
+            paper_url = paper_id
+            # Extract paper ID from URL
+            parts = paper_url.split("/")
+            if len(parts) >= 2:
+                paper_id = f"{parts[-2]}/{parts[-1]}"
+        else:
+            paper_url = f"{self.IACR_BASE_URL}/{paper_id}"
 
-            # Make request
-            response = self.session.get(paper_url)
-
-            if response.status_code != 200:
-                logger.error(
-                    f"Failed to fetch paper details: HTTP {response.status_code}"
-                )
-                return None
-
-            # Parse the page
-            soup = BeautifulSoup(response.text, "html.parser")
-
-            # Extract title from h3 element
-            title = ""
-            title_elem = soup.find("h3", class_="mb-3")
-            if title_elem:
-                title = title_elem.get_text(strip=True)
-
-            # Extract authors from the italic paragraph
-            authors = []
-            author_elem = soup.find("p", class_="fst-italic")
-            if author_elem:
-                author_text = author_elem.get_text(strip=True)
-                # Split by " and " to get individual authors
-                authors = [
-                    author.strip()
-                    for author in author_text.replace(" and ", ",").split(",")
-                ]
-
-            # Extract abstract from the paragraph with white-space: pre-wrap style
-            abstract = ""
-            abstract_p = soup.find("p", style="white-space: pre-wrap;")
-            if abstract_p:
-                abstract = abstract_p.get_text(strip=True)
-
-            # Extract metadata using a simpler, safer approach
-            publication_info = ""
-            keywords = []
-            history_entries = []
-            last_updated = None
-
-            # Extract publication info
-            page_text = soup.get_text()
-            lines = page_text.split("\n")
-
-            # Find publication info
-            for i, line in enumerate(lines):
-                if "Publication info" in line and i + 1 < len(lines):
-                    publication_info = lines[i + 1].strip()
-                    break
-
-            # Find keywords using CSS selector for keyword badges
-            try:
-                keyword_elements = soup.select("a.badge.bg-secondary.keyword")
-                keywords = [elem.get_text(strip=True) for elem in keyword_elements]
-            except:
-                keywords = []
-
-            # Find history entries
-            history_found = False
-            for i, line in enumerate(lines):
-                if "History" in line and ":" not in line:
-                    history_found = True
-                    continue
-                elif (
-                    history_found
-                    and ":" in line
-                    and not line.strip().startswith("Short URL")
-                ):
-                    history_entries.append(line.strip())
-                    # Try to extract the last updated date from the first history entry
-                    if not last_updated:
-                        date_str = line.split(":")[0].strip()
-                        try:
-                            last_updated = datetime.strptime(date_str, "%Y-%m-%d")
-                        except ValueError:
-                            pass
-                elif history_found and (
-                    line.strip().startswith("Short URL")
-                    or line.strip().startswith("License")
-                ):
-                    break
-
-            # Combine history entries
-            history = "; ".join(history_entries) if history_entries else ""
-
-            # Construct PDF URL
-            pdf_url = f"{self.IACR_BASE_URL}/{paper_id}.pdf"
-
-            # Use last updated date or current date as published date
-            published_date = last_updated if last_updated else datetime.now()
-
-            return Paper(
-                paper_id=paper_id,
-                title=title,
-                authors=authors,
-                abstract=abstract,
-                url=paper_url,
-                pdf_url=pdf_url,
-                published_date=published_date,
-                updated_date=last_updated,
-                source="iacr",
-                categories=[],
-                keywords=keywords,
-                doi="",
-                citations=0,
-                extra={"publication_info": publication_info, "history": history},
-            )
-
-        except Exception as e:
-            logger.error(f"Error fetching paper details for {paper_id}: {e}")
+        # Make request
+        response = request(
+            "IACR", self.session.get, paper_url, allow_404=True
+        )
+        if response is None:
             return None
+
+        # Parse the page
+        soup = BeautifulSoup(response.text, "html.parser")
+
+        # Extract title from h3 element
+        title = ""
+        title_elem = soup.find("h3", class_="mb-3")
+        if title_elem:
+            title = title_elem.get_text(strip=True)
+        if not title:
+            raise SourceError("IACR", "unrecognised paper page (blocked or layout changed)")
+
+        # Extract authors from the italic paragraph
+        authors = []
+        author_elem = soup.find("p", class_="fst-italic")
+        if author_elem:
+            author_text = author_elem.get_text(strip=True)
+            # Split by " and " to get individual authors
+            authors = [
+                author.strip()
+                for author in author_text.replace(" and ", ",").split(",")
+            ]
+
+        # Extract abstract from the paragraph with white-space: pre-wrap style
+        abstract = ""
+        abstract_p = soup.find("p", style="white-space: pre-wrap;")
+        if abstract_p:
+            abstract = abstract_p.get_text(strip=True)
+
+        # Extract metadata using a simpler, safer approach
+        publication_info = ""
+        keywords = []
+        history_entries = []
+        last_updated = None
+
+        # Extract publication info
+        page_text = soup.get_text()
+        lines = page_text.split("\n")
+
+        # Find publication info
+        for i, line in enumerate(lines):
+            if "Publication info" in line and i + 1 < len(lines):
+                publication_info = lines[i + 1].strip()
+                break
+
+        # Find keywords using CSS selector for keyword badges
+        try:
+            keyword_elements = soup.select("a.badge.bg-secondary.keyword")
+            keywords = [elem.get_text(strip=True) for elem in keyword_elements]
+        except:
+            keywords = []
+
+        # Find history entries
+        history_found = False
+        for i, line in enumerate(lines):
+            if "History" in line and ":" not in line:
+                history_found = True
+                continue
+            elif (
+                history_found
+                and ":" in line
+                and not line.strip().startswith("Short URL")
+            ):
+                history_entries.append(line.strip())
+                # Try to extract the last updated date from the first history entry
+                if not last_updated:
+                    date_str = line.split(":")[0].strip()
+                    try:
+                        last_updated = datetime.strptime(date_str, "%Y-%m-%d")
+                    except ValueError:
+                        pass
+            elif history_found and (
+                line.strip().startswith("Short URL")
+                or line.strip().startswith("License")
+            ):
+                break
+
+        # Combine history entries
+        history = "; ".join(history_entries) if history_entries else ""
+
+        # Construct PDF URL
+        pdf_url = f"{self.IACR_BASE_URL}/{paper_id}.pdf"
+
+        # Use last updated date or current date as published date
+        published_date = last_updated if last_updated else datetime.now()
+
+        return Paper(
+            paper_id=paper_id,
+            title=title,
+            authors=authors,
+            abstract=abstract,
+            url=paper_url,
+            pdf_url=pdf_url,
+            published_date=published_date,
+            updated_date=last_updated,
+            source="iacr",
+            categories=[],
+            keywords=keywords,
+            doi="",
+            citations=0,
+            extra={"publication_info": publication_info, "history": history},
+        )
 
 
 if __name__ == "__main__":

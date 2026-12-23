@@ -13,6 +13,7 @@ from .academic_platforms.crossref import CrossRefSearcher
 from .academic_platforms.openalex import OpenAlexSearcher
 
 # from .academic_platforms.hub import SciHubSearcher
+from .errors import SourceError
 from .paper import Paper
 
 # Initialize MCP server
@@ -50,10 +51,11 @@ async def search_arxiv(
     query: str, max_results: int = 10, abstract_limit: int = 200,
     date_from: Optional[str] = None, date_to: Optional[str] = None
 ) -> List[Dict]:
-    """Search academic papers from arXiv.
+    """Search academic papers from arXiv, most relevant first.
 
     Args:
-        query: Search query string (e.g., 'machine learning').
+        query: Search query string (e.g., 'machine learning'). All words must match;
+            double-quote a phrase, or use arXiv syntax (e.g., 'ti:drone AND cat:cs.CV').
         max_results: Maximum number of papers to return (default: 10).
         abstract_limit: Max chars for abstract (0=omit, -1=full, default: 200).
         date_from: Start date YYYY-MM-DD (e.g., '2024-01-01').
@@ -198,6 +200,8 @@ async def download_paper(paper_id: str, source: str, save_path: str = "./downloa
         return searcher.download_pdf(paper_id, save_path)
     except NotImplementedError as e:
         return str(e)
+    except SourceError:
+        raise  # reported to the caller as a tool error
     except Exception as e:
         return f"Error downloading paper: {e}"
 
@@ -220,6 +224,8 @@ async def read_paper(paper_id: str, source: str, save_path: str = "./downloads")
         return searcher.read_paper(paper_id, save_path)
     except NotImplementedError as e:
         return str(e)
+    except SourceError:
+        raise  # reported to the caller as a tool error
     except Exception as e:
         return f"Error reading paper: {e}"
 
@@ -375,15 +381,26 @@ async def get_paper_by_doi(doi: str, abstract_limit: int = 200) -> Dict:
     Returns:
         Paper metadata in dictionary format, or empty dict if not found.
     """
-    # Try OpenAlex first (has citations, categories)
-    paper = openalex_searcher.get_work_by_doi(doi)
-    if paper:
-        return paper.to_dict(abstract_limit=abstract_limit)
+    # Try OpenAlex first (has citations, categories), then CrossRef
+    openalex_error = None
+    try:
+        paper = openalex_searcher.get_work_by_doi(doi)
+        if paper:
+            return paper.to_dict(abstract_limit=abstract_limit)
+    except SourceError as e:
+        openalex_error = e
 
-    # Fallback to CrossRef
-    paper = crossref_searcher.get_paper_by_doi(doi)
+    try:
+        paper = crossref_searcher.get_paper_by_doi(doi)
+    except SourceError as e:
+        if openalex_error:
+            raise SourceError('get_paper_by_doi', f'{openalex_error}; {e}') from None
+        raise
     if paper:
         return paper.to_dict(abstract_limit=abstract_limit)
+    if openalex_error:
+        # Not in CrossRef, but it may be in OpenAlex: not a genuine "not found"
+        raise openalex_error
 
     return {}
 

@@ -16,7 +16,7 @@ dependencies = [
     "requests",
     "feedparser",
     "fastmcp",
-    "mcp[cli]>=1.6.0",
+    "mcp[cli]>=1.6.0,<2", # 2.x removed mcp.server.fastmcp
     "PyPDF2>=3.0.0",
     "beautifulsoup4>=4.12.0",
     "lxml>=4.9.0", # Better HTML parser for BeautifulSoup

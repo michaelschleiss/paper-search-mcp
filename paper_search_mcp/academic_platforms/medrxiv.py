@@ -2,8 +2,12 @@ from typing import List
 import requests
 import os
 from datetime import datetime, timedelta
+import logging
+from ..errors import SourceError, parse_items, parse_json, request
 from ..paper import Paper
 from PyPDF2 import PdfReader
+
+logger = logging.getLogger(__name__)
 
 class PaperSource:
     """Abstract base class for paper sources"""
@@ -58,48 +62,55 @@ class MedRxivSearcher(PaperSource):
             url = f"{self.BASE_URL}/{start_date}/{end_date}/{cursor}"
             if category:
                 url += f"?category={category}"
-
-            tries = 0
-            while tries < self.max_retries:
-                try:
-                    response = self.session.get(url, timeout=self.timeout)
-                    response.raise_for_status()
-                    data = response.json()
-                    collection = data.get('collection', [])
-                    for item in collection:
-                        try:
-                            date = datetime.strptime(item['date'], '%Y-%m-%d')
-                            papers.append(Paper(
-                                paper_id=item['doi'],
-                                title=item['title'],
-                                authors=item['authors'].split('; '),
-                                abstract=item['abstract'],
-                                url=f"https://www.medrxiv.org/content/{item['doi']}v{item.get('version', '1')}",
-                                pdf_url=f"https://www.medrxiv.org/content/{item['doi']}v{item.get('version', '1')}.full.pdf",
-                                published_date=date,
-                                updated_date=date,
-                                source="medrxiv",
-                                categories=[item['category']],
-                                keywords=[],
-                                doi=item['doi']
-                            ))
-                        except Exception as e:
-                            print(f"Error parsing medRxiv entry: {e}")
-                    if len(collection) < 100:
-                        break  # No more results
-                    cursor += 100
-                    break  # Exit retry loop on success
-                except requests.exceptions.RequestException as e:
-                    tries += 1
-                    if tries == self.max_retries:
-                        print(f"Failed to connect to medRxiv API after {self.max_retries} attempts: {e}")
-                        break
-                    print(f"Attempt {tries} failed, retrying...")
-            else:
-                continue
-            break
+            try:
+                collection = self._fetch_collection(url)
+                papers.extend(parse_items('medRxiv', collection, self._parse_item))
+            except SourceError as e:
+                if not papers:
+                    raise
+                logger.warning(f"Returning partial results: {e}")
+                break
+            if len(collection) < 100:
+                break  # No more results
+            cursor += 100
 
         return papers[:max_results]
+
+    def _fetch_collection(self, url: str) -> list:
+        """Fetch one page of the API, retrying connection and server errors."""
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                response = request('medRxiv', self.session.get, url, timeout=self.timeout)
+                break
+            except SourceError as e:
+                client_error = e.status is not None and e.status < 500
+                if client_error or attempt == self.max_retries:
+                    raise
+                logger.warning(f"Attempt {attempt} failed, retrying...")
+        data = parse_json('medRxiv', response)
+        if 'collection' in data:
+            return data['collection']
+        status = ' '.join(str(m.get('status', '')) for m in data.get('messages', []))
+        if 'no posts found' in status.lower():
+            return []
+        raise SourceError('medRxiv', f"unexpected response: {status or 'no collection field'}")
+
+    def _parse_item(self, item: dict) -> Paper:
+        date = datetime.strptime(item['date'], '%Y-%m-%d')
+        return Paper(
+            paper_id=item['doi'],
+            title=item['title'],
+            authors=item['authors'].split('; '),
+            abstract=item['abstract'],
+            url=f"https://www.medrxiv.org/content/{item['doi']}v{item.get('version', '1')}",
+            pdf_url=f"https://www.medrxiv.org/content/{item['doi']}v{item.get('version', '1')}.full.pdf",
+            published_date=date,
+            updated_date=date,
+            source="medrxiv",
+            categories=[item['category']],
+            keywords=[],
+            doi=item['doi']
+        )
 
     def download_pdf(self, paper_id: str, save_path: str) -> str:
         """
@@ -116,25 +127,27 @@ class MedRxivSearcher(PaperSource):
             raise ValueError("Invalid paper_id: paper_id is empty")
 
         pdf_url = f"https://www.medrxiv.org/content/{paper_id}v1.full.pdf"
-        tries = 0
-        while tries < self.max_retries:
+        # Add User-Agent to avoid potential 403 errors
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+        }
+        for attempt in range(1, self.max_retries + 1):
             try:
-                # Add User-Agent to avoid potential 403 errors
-                headers = {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-                }
-                response = self.session.get(pdf_url, timeout=self.timeout, headers=headers)
-                response.raise_for_status()
-                os.makedirs(save_path, exist_ok=True)
-                output_file = f"{save_path}/{paper_id.replace('/', '_')}.pdf"
-                with open(output_file, 'wb') as f:
-                    f.write(response.content)
-                return output_file
-            except requests.exceptions.RequestException as e:
-                tries += 1
-                if tries == self.max_retries:
-                    raise Exception(f"Failed to download PDF after {self.max_retries} attempts: {e}")
-                print(f"Attempt {tries} failed, retrying...")
+                response = request(
+                    'medRxiv', self.session.get, pdf_url,
+                    timeout=self.timeout, headers=headers
+                )
+                break
+            except SourceError as e:
+                client_error = e.status is not None and e.status < 500
+                if client_error or attempt == self.max_retries:
+                    raise
+                logger.warning(f"Attempt {attempt} failed, retrying...")
+        os.makedirs(save_path, exist_ok=True)
+        output_file = f"{save_path}/{paper_id.replace('/', '_')}.pdf"
+        with open(output_file, 'wb') as f:
+            f.write(response.content)
+        return output_file
     
     def read_paper(self, paper_id: str, save_path: str = "./downloads") -> str:
         """

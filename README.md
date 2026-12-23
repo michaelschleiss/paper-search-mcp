@@ -58,6 +58,19 @@ All search tools support these common parameters:
 
 > **Note**: Google Scholar only supports year-level filtering (month/day are ignored).
 
+### API Keys (optional)
+
+Without keys, OpenAlex and Semantic Scholar are often rate limited. Set these environment variables for the server process to use your own keys:
+
+| Variable | Source |
+|----------|--------|
+| `OPENALEX_API_KEY` | OpenAlex |
+| `SEMANTIC_SCHOLAR_API_KEY` | Semantic Scholar |
+
+### Errors
+
+A source that cannot be queried (HTTP error, rate limit, timeout, unreadable response, blocking) returns a tool error. An empty list means the search ran and matched nothing.
+
 ---
 
 ## Installation

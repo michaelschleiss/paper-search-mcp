@@ -4,6 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 import time
 import random
+from ..errors import SourceError, parse_items, parse_json, request, require
 from ..paper import Paper
 import logging
 from PyPDF2 import PdfReader
@@ -156,52 +157,35 @@ class SemanticSearcher(PaperSource):
             return None
         return api_key.strip()
     
-    def request_api(self, path: str, params: dict) -> dict:
+    def request_api(self, path: str, params: dict):
         """
         Make a request to the Semantic Scholar API with optional API key.
+
+        Rate limited requests are retried with exponential backoff.
+
+        Raises:
+            SourceError: If the request fails
         """
         max_retries = 3
         retry_delay = 2  # seconds
-        
+
+        api_key = self.get_api_key()
+        headers = {"x-api-key": api_key} if api_key else {}
+        hint = "" if api_key else "set SEMANTIC_SCHOLAR_API_KEY to use an API key"
+
         for attempt in range(max_retries):
             try:
-                api_key = self.get_api_key()
-                headers = {"x-api-key": api_key} if api_key else {}
-                url = f"{self.SEMANTIC_BASE_URL}/{path}"
-                response = self.session.get(url, params=params, headers=headers)
-                
-                # 检查是否是429错误（限流）
-                if response.status_code == 429:
-                    if attempt < max_retries - 1:
-                        wait_time = retry_delay * (2 ** attempt)  # 指数退避
-                        logger.warning(f"Rate limited (429). Waiting {wait_time} seconds before retry {attempt + 1}/{max_retries}")
-                        time.sleep(wait_time)
-                        continue
-                    else:
-                        logger.error(f"Rate limited (429) after {max_retries} attempts. Please wait before making more requests.")
-                        return {"error": "rate_limited", "status_code": 429, "message": "Too many requests. Please wait before retrying."}
-                
-                response.raise_for_status()
-                return response
-                
-            except requests.exceptions.HTTPError as e:
-                if e.response.status_code == 429:
-                    if attempt < max_retries - 1:
-                        wait_time = retry_delay * (2 ** attempt)
-                        logger.warning(f"Rate limited (429). Waiting {wait_time} seconds before retry {attempt + 1}/{max_retries}")
-                        time.sleep(wait_time)
-                        continue
-                    else:
-                        logger.error(f"Rate limited (429) after {max_retries} attempts. Please wait before making more requests.")
-                        return {"error": "rate_limited", "status_code": 429, "message": "Too many requests. Please wait before retrying."}
-                else:
-                    logger.error(f"HTTP Error requesting API: {e}")
-                    return {"error": "http_error", "status_code": e.response.status_code, "message": str(e)}
-            except Exception as e:
-                logger.error(f"Error requesting API: {e}")
-                return {"error": "general_error", "message": str(e)}
-        
-        return {"error": "max_retries_exceeded", "message": "Maximum retry attempts exceeded"}
+                return request(
+                    "Semantic Scholar", self.session.get,
+                    f"{self.SEMANTIC_BASE_URL}/{path}",
+                    params=params, headers=headers, hint=hint,
+                )
+            except SourceError as e:
+                if e.status != 429 or attempt == max_retries - 1:
+                    raise
+                wait_time = retry_delay * (2 ** attempt)
+                logger.warning(f"Rate limited (429). Waiting {wait_time} seconds before retry {attempt + 1}/{max_retries}")
+                time.sleep(wait_time)
 
     def search(self, query: str, year: Optional[str] = None, max_results: int = 10,
                date_from: Optional[str] = None, date_to: Optional[str] = None) -> List[Paper]:
@@ -221,63 +205,34 @@ class SemanticSearcher(PaperSource):
 
         Returns:
             List[Paper]: List of paper objects
+
+        Raises:
+            SourceError: If Semantic Scholar could not be queried
         """
-        papers = []
+        if not query.strip():
+            return []
 
-        try:
-            fields = ["title", "abstract", "year", "citationCount", "authors", "url","publicationDate","externalIds","fieldsOfStudy"]
-            # Construct search parameters
-            params = {
-                "query": query,
-                "limit": max_results,
-                "fields": ",".join(fields),
-            }
-            # Date filtering: date_from/date_to take precedence over year
-            if date_from or date_to:
-                start = date_from if date_from else ""
-                end = date_to if date_to else ""
-                params["publicationDateOrYear"] = f"{start}:{end}"
-            elif year:
-                params["year"] = year
-            # Make request
-            response = self.request_api("paper/search", params)
-            
-            # Check for errors
-            if isinstance(response, dict) and "error" in response:
-                error_msg = response.get("message", "Unknown error")
-                if response.get("error") == "rate_limited":
-                    logger.error(f"Rate limited by Semantic Scholar API: {error_msg}")
-                else:
-                    logger.error(f"Semantic Scholar API error: {error_msg}")
-                return papers
-            
-            # Check response status code
-            if not hasattr(response, 'status_code') or response.status_code != 200:
-                status_code = getattr(response, 'status_code', 'unknown')
-                logger.error(f"Semantic Scholar search failed with status {status_code}")
-                return papers
-                
-            data = response.json()
-            results = data['data']
+        fields = ["title", "abstract", "year", "citationCount", "authors", "url","publicationDate","externalIds","fieldsOfStudy"]
+        # Construct search parameters
+        params = {
+            "query": query,
+            "limit": max_results,
+            "fields": ",".join(fields),
+        }
+        # Date filtering: date_from/date_to take precedence over year
+        if date_from or date_to:
+            start = date_from if date_from else ""
+            end = date_to if date_to else ""
+            params["publicationDateOrYear"] = f"{start}:{end}"
+        elif year:
+            params["year"] = year
 
-            if not results:
-                logger.info("No results found for the query")
-                return papers
-
-            # Process each result
-            for i, item in enumerate(results):
-                if len(papers) >= max_results:
-                    break
-
-                logger.info(f"Processing paper {i+1}/{min(len(results), max_results)}")
-                paper = self._parse_paper(item)
-                if paper:
-                    papers.append(paper)
-
-        except Exception as e:
-            logger.error(f"Semantic Scholar search error: {e}")
-
-        return papers[:max_results]
+        data = parse_json("Semantic Scholar", self.request_api("paper/search", params))
+        # The API omits "data" when nothing matches
+        if data.get("total") == 0:
+            return []
+        results = require("Semantic Scholar", data, "data")
+        return parse_items("Semantic Scholar", results[:max_results], self._parse_paper)
 
     def download_pdf(self, paper_id: str, save_path: str) -> str:
         """
@@ -302,9 +257,7 @@ class SemanticSearcher(PaperSource):
             paper = self.get_paper_details(paper_id)
             if not paper or not paper.pdf_url:
                 return f"Error: Could not find PDF URL for paper {paper_id}"
-            pdf_url = paper.pdf_url
-            pdf_response = requests.get(pdf_url, timeout=30)
-            pdf_response.raise_for_status()
+            pdf_response = request("Semantic Scholar PDF host", requests.get, paper.pdf_url)
             
             # Create download directory if it doesn't exist
             os.makedirs(save_path, exist_ok=True)
@@ -315,6 +268,8 @@ class SemanticSearcher(PaperSource):
             with open(pdf_path, "wb") as f:
                 f.write(pdf_response.content)
             return pdf_path
+        except SourceError:
+            raise
         except Exception as e:
             logger.error(f"PDF download error: {e}")
             return f"Error downloading PDF: {e}"
@@ -347,8 +302,7 @@ class SemanticSearcher(PaperSource):
                 return f"Error: Could not find PDF URL for paper {paper_id}"
 
             # Download the PDF
-            pdf_response = requests.get(paper.pdf_url, timeout=30)
-            pdf_response.raise_for_status()
+            pdf_response = request("Semantic Scholar PDF host", requests.get, paper.pdf_url)
 
             # Create download directory if it doesn't exist
             os.makedirs(save_path, exist_ok=True)
@@ -378,9 +332,8 @@ class SemanticSearcher(PaperSource):
 
             return metadata + text.strip()
 
-        except requests.RequestException as e:
-            logger.error(f"Error downloading PDF: {e}")
-            return f"Error downloading PDF: {e}"
+        except SourceError:
+            raise
         except Exception as e:
             logger.error(f"Read paper error: {e}")
             return f"Error reading paper: {e}"
@@ -401,40 +354,24 @@ class SemanticSearcher(PaperSource):
             - URL:<url> (e.g., "URL:https://arxiv.org/abs/2106.15928v1")
 
         Returns:
-            Paper: Detailed paper object with full metadata
+            Paper: Detailed paper object with full metadata, or None if unknown
+
+        Raises:
+            SourceError: If Semantic Scholar could not be queried
         """
+        fields = ["title", "abstract", "year", "citationCount", "authors", "url","publicationDate","externalIds","fieldsOfStudy"]
+        params = {
+            "fields": ",".join(fields),
+        }
+
         try:
-            fields = ["title", "abstract", "year", "citationCount", "authors", "url","publicationDate","externalIds","fieldsOfStudy"]
-            params = {
-                "fields": ",".join(fields),
-            }
-            
             response = self.request_api(f"paper/{paper_id}", params)
-            
-            # Check for errors
-            if isinstance(response, dict) and "error" in response:
-                error_msg = response.get("message", "Unknown error")
-                if response.get("error") == "rate_limited":
-                    logger.error(f"Rate limited by Semantic Scholar API: {error_msg}")
-                else:
-                    logger.error(f"Semantic Scholar API error: {error_msg}")
+        except SourceError as e:
+            if e.status == 404:
                 return None
-            
-            # Check response status code
-            if not hasattr(response, 'status_code') or response.status_code != 200:
-                status_code = getattr(response, 'status_code', 'unknown')
-                logger.error(f"Semantic Scholar paper details fetch failed with status {status_code}")
-                return None
-                
-            results = response.json()
-            paper = self._parse_paper(results)
-            if paper:
-                return paper
-            else:
-                return None
-        except Exception as e:
-            logger.error(f"Error fetching paper details for {paper_id}: {e}")
-            return None
+            raise
+        data = parse_json("Semantic Scholar", response)
+        return parse_items("Semantic Scholar", [data], self._parse_paper)[0]
 
 
 if __name__ == "__main__":

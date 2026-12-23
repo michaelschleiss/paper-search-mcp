@@ -1,8 +1,10 @@
 # paper_search_mcp/academic_platforms/openalex.py
 from typing import List, Optional, Dict, Any
 from datetime import datetime
+import os
 import requests
 import logging
+from ..errors import SourceError, parse_items, parse_json, request, require
 from ..paper import Paper
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,26 @@ class OpenAlexSearcher:
             'User-Agent': f'paper-search-mcp/0.1 (mailto:{self.USER_EMAIL})'
         })
 
+    def _get(self, path: str, params: Dict[str, Any], allow_404: bool = False) -> Optional[Dict]:
+        """GET an API path, adding the API key from OPENALEX_API_KEY if set.
+
+        Returns the decoded JSON, or None on 404 when allow_404 is set.
+        """
+        api_key = os.getenv('OPENALEX_API_KEY', '').strip()
+        hint = ''
+        if api_key:
+            params = {**params, 'api_key': api_key}
+        else:
+            hint = 'set OPENALEX_API_KEY to use a free API key'
+        response = request(
+            'OpenAlex', self.session.get, f'{self.BASE_URL}{path}',
+            params=params, allow_404=allow_404, hint=hint
+        )
+        return None if response is None else parse_json('OpenAlex', response)
+
+    def _parse_results(self, data: Dict) -> List[Paper]:
+        return parse_items('OpenAlex', require('OpenAlex', data, 'results'), self._parse_work)
+
     def search(
         self,
         query: str,
@@ -44,41 +66,27 @@ class OpenAlexSearcher:
 
         Returns:
             List of Paper objects
+
+        Raises:
+            SourceError: If OpenAlex could not be queried
         """
-        try:
-            # Build filter string
-            filters = [f'title_and_abstract.search:{query}']
+        # Commas separate filters in OpenAlex, so they cannot appear in the query
+        filters = [f"title_and_abstract.search:{query.replace(',', ' ')}"]
 
-            if date_from:
-                filters.append(f'from_publication_date:{date_from}')
-            if date_to:
-                filters.append(f'to_publication_date:{date_to}')
+        if date_from:
+            filters.append(f'from_publication_date:{date_from}')
+        if date_to:
+            filters.append(f'to_publication_date:{date_to}')
 
-            params = {
-                'filter': ','.join(filters),
-                'per_page': min(max_results, 200),  # OpenAlex max is 200
-                'mailto': self.USER_EMAIL,
-                'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,type,cited_by_count,topics'
-            }
+        params = {
+            'filter': ','.join(filters),
+            'per_page': min(max_results, 200),  # OpenAlex max is 200
+            'mailto': self.USER_EMAIL,
+            'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,type,cited_by_count,topics'
+        }
 
-            response = self.session.get(f'{self.BASE_URL}/works', params=params)
-            response.raise_for_status()
-            data = response.json()
-
-            papers = []
-            for item in data.get('results', []):
-                paper = self._parse_work(item)
-                if paper:
-                    papers.append(paper)
-
-            return papers[:max_results]
-
-        except requests.RequestException as e:
-            logger.error(f"OpenAlex search error: {e}")
-            return []
-        except Exception as e:
-            logger.error(f"Unexpected error in OpenAlex search: {e}")
-            return []
+        data = self._get('/works', params)
+        return self._parse_results(data)[:max_results]
 
     def _parse_work(self, item: Dict[str, Any]) -> Optional[Paper]:
         """Parse an OpenAlex work object into a Paper."""
@@ -183,29 +191,20 @@ class OpenAlexSearcher:
         Returns:
             Paper object if found, None otherwise
         """
-        try:
-            # Clean DOI - remove URL prefix if present
-            if doi.startswith('https://doi.org/'):
-                doi = doi[16:]
-            elif doi.startswith('http://doi.org/'):
-                doi = doi[15:]
-            elif doi.startswith('doi:'):
-                doi = doi[4:]
+        # Clean DOI - remove URL prefix if present
+        if doi.startswith('https://doi.org/'):
+            doi = doi[16:]
+        elif doi.startswith('http://doi.org/'):
+            doi = doi[15:]
+        elif doi.startswith('doi:'):
+            doi = doi[4:]
 
-            url = f'{self.BASE_URL}/works/https://doi.org/{doi}'
-            params = {'mailto': self.USER_EMAIL}
-
-            response = self.session.get(url, params=params)
-
-            if response.status_code == 404:
-                return None
-
-            response.raise_for_status()
-            return self._parse_work(response.json())
-
-        except Exception as e:
-            logger.error(f"Error fetching work by DOI {doi}: {e}")
+        data = self._get(
+            f'/works/https://doi.org/{doi}', {'mailto': self.USER_EMAIL}, allow_404=True
+        )
+        if data is None:
             return None
+        return parse_items('OpenAlex', [data], self._parse_work)[0]
 
     def get_work_by_id(self, openalex_id: str) -> Optional[Paper]:
         """Get a specific work by OpenAlex ID.
@@ -216,25 +215,16 @@ class OpenAlexSearcher:
         Returns:
             Paper object if found, None otherwise
         """
-        try:
-            # Ensure proper ID format
-            if not openalex_id.startswith('W'):
-                openalex_id = f'W{openalex_id}'
+        # Ensure proper ID format
+        if not openalex_id.startswith('W'):
+            openalex_id = f'W{openalex_id}'
 
-            url = f'{self.BASE_URL}/works/{openalex_id}'
-            params = {'mailto': self.USER_EMAIL}
-
-            response = self.session.get(url, params=params)
-
-            if response.status_code == 404:
-                return None
-
-            response.raise_for_status()
-            return self._parse_work(response.json())
-
-        except Exception as e:
-            logger.error(f"Error fetching OpenAlex work {openalex_id}: {e}")
+        data = self._get(
+            f'/works/{openalex_id}', {'mailto': self.USER_EMAIL}, allow_404=True
+        )
+        if data is None:
             return None
+        return parse_items('OpenAlex', [data], self._parse_work)[0]
 
     def download_pdf(self, paper_id: str, save_path: str) -> str:
         """Download PDF if available (open access only).
@@ -256,9 +246,7 @@ class OpenAlexSearcher:
                 "Try accessing via DOI or publisher URL."
             )
 
-        import os
-        response = self.session.get(paper.pdf_url)
-        response.raise_for_status()
+        response = request('OpenAlex PDF host', self.session.get, paper.pdf_url, timeout=60)
 
         os.makedirs(save_path, exist_ok=True)
         output_file = f"{save_path}/{paper_id}.pdf"
@@ -278,7 +266,6 @@ class OpenAlexSearcher:
             Extracted text content
         """
         from ..pdf_utils import extract_text_from_pdf
-        import os
 
         try:
             pdf_path = f"{save_path}/{paper_id}.pdf"
@@ -287,6 +274,8 @@ class OpenAlexSearcher:
 
             return extract_text_from_pdf(pdf_path)
 
+        except SourceError:
+            raise
         except Exception as e:
             return f"Could not read paper: {e}"
 
@@ -300,48 +289,29 @@ class OpenAlexSearcher:
         Returns:
             List of Paper objects for referenced works
         """
-        try:
-            # Ensure proper ID format
-            if not paper_id.startswith('W'):
-                paper_id = f'W{paper_id}'
+        # Ensure proper ID format
+        if not paper_id.startswith('W'):
+            paper_id = f'W{paper_id}'
 
-            # Get the work to extract referenced_works
-            url = f'{self.BASE_URL}/works/{paper_id}'
-            params = {'mailto': self.USER_EMAIL}
-            response = self.session.get(url, params=params)
-            response.raise_for_status()
-            data = response.json()
-
-            referenced_ids = data.get('referenced_works', [])
-            if not referenced_ids:
-                return []
-
-            # Extract IDs and fetch details
-            ref_ids = [r.replace('https://openalex.org/', '') for r in referenced_ids[:max_results]]
-
-            # Batch fetch referenced works
-            filter_str = '|'.join(ref_ids)
-            params = {
-                'filter': f'openalex:{filter_str}',
-                'per_page': max_results,
-                'sort': 'cited_by_count:desc',
-                'mailto': self.USER_EMAIL,
-                'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,cited_by_count,topics'
-            }
-            response = self.session.get(f'{self.BASE_URL}/works', params=params)
-            response.raise_for_status()
-
-            papers = []
-            for item in response.json().get('results', []):
-                paper = self._parse_work(item)
-                if paper:
-                    papers.append(paper)
-
-            return papers
-
-        except Exception as e:
-            logger.error(f"Error fetching references for {paper_id}: {e}")
+        # Get the work to extract referenced_works
+        data = self._get(f'/works/{paper_id}', {'mailto': self.USER_EMAIL})
+        referenced_ids = require('OpenAlex', data, 'referenced_works')
+        if not referenced_ids:
             return []
+
+        # Extract IDs and fetch details
+        ref_ids = [r.replace('https://openalex.org/', '') for r in referenced_ids[:max_results]]
+
+        # Batch fetch referenced works
+        filter_str = '|'.join(ref_ids)
+        params = {
+            'filter': f'openalex:{filter_str}',
+            'per_page': max_results,
+            'sort': 'cited_by_count:desc',
+            'mailto': self.USER_EMAIL,
+            'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,cited_by_count,topics'
+        }
+        return self._parse_results(self._get('/works', params))
 
     def get_citing_papers(self, paper_id: str, max_results: int = 25) -> List[Paper]:
         """Get papers that cite this work (incoming citations).
@@ -353,34 +323,19 @@ class OpenAlexSearcher:
         Returns:
             List of Paper objects for citing works
         """
-        try:
-            # Ensure proper ID format
-            if not paper_id.startswith('W'):
-                paper_id = f'W{paper_id}'
+        # Ensure proper ID format
+        if not paper_id.startswith('W'):
+            paper_id = f'W{paper_id}'
 
-            params = {
-                'filter': f'cites:{paper_id}',
-                'per_page': min(max_results, 200),
-                'sort': 'cited_by_count:desc',
-                'mailto': self.USER_EMAIL,
-                'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,cited_by_count,topics'
-            }
+        params = {
+            'filter': f'cites:{paper_id}',
+            'per_page': min(max_results, 200),
+            'sort': 'cited_by_count:desc',
+            'mailto': self.USER_EMAIL,
+            'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,cited_by_count,topics'
+        }
 
-            response = self.session.get(f'{self.BASE_URL}/works', params=params)
-            response.raise_for_status()
-            data = response.json()
-
-            papers = []
-            for item in data.get('results', []):
-                paper = self._parse_work(item)
-                if paper:
-                    papers.append(paper)
-
-            return papers[:max_results]
-
-        except Exception as e:
-            logger.error(f"Error fetching citing papers for {paper_id}: {e}")
-            return []
+        return self._parse_results(self._get('/works', params))[:max_results]
 
 
     def search_authors(self, name: str, max_results: int = 10) -> List[Dict]:
@@ -393,42 +348,28 @@ class OpenAlexSearcher:
         Returns:
             List of author metadata dictionaries
         """
-        try:
-            params = {
-                'search': name,
-                'per_page': min(max_results, 200),
-                'mailto': self.USER_EMAIL
-            }
+        params = {
+            'search': name,
+            'per_page': min(max_results, 200),
+            'mailto': self.USER_EMAIL
+        }
 
-            response = self.session.get(f'{self.BASE_URL}/authors', params=params)
-            response.raise_for_status()
-            data = response.json()
+        data = self._get('/authors', params)
+        results = require('OpenAlex', data, 'results')
+        return parse_items('OpenAlex', results, self._parse_author)[:max_results]
 
-            authors = []
-            for a in data.get('results', []):
-                author_id = a.get('id', '').replace('https://openalex.org/', '')
-                affiliations = [aff.get('display_name') for aff in a.get('affiliations', []) if aff.get('display_name')]
-
-                authors.append({
-                    'id': author_id,
-                    'name': a.get('display_name', ''),
-                    'works_count': a.get('works_count', 0),
-                    'citations': a.get('cited_by_count', 0),
-                    'affiliations': affiliations[:3] if affiliations else None,
-                    'orcid': a.get('orcid', '').replace('https://orcid.org/', '') if a.get('orcid') else None
-                })
-
-            # Filter out None values
-            for author in authors:
-                for key in list(author.keys()):
-                    if author[key] is None:
-                        del author[key]
-
-            return authors[:max_results]
-
-        except Exception as e:
-            logger.error(f"Error searching authors: {e}")
-            return []
+    def _parse_author(self, a: Dict[str, Any]) -> Dict:
+        """Parse an OpenAlex author object, omitting missing values."""
+        affiliations = [aff.get('display_name') for aff in a.get('affiliations', []) if aff.get('display_name')]
+        author = {
+            'id': a.get('id', '').replace('https://openalex.org/', ''),
+            'name': a.get('display_name', ''),
+            'works_count': a.get('works_count', 0),
+            'citations': a.get('cited_by_count', 0),
+            'affiliations': affiliations[:3] if affiliations else None,
+            'orcid': a.get('orcid', '').replace('https://orcid.org/', '') if a.get('orcid') else None
+        }
+        return {k: v for k, v in author.items() if v is not None}
 
     def get_author_papers(
         self, author_id: str, max_results: int = 25,
@@ -445,41 +386,26 @@ class OpenAlexSearcher:
         Returns:
             List of Paper objects sorted by citation count
         """
-        try:
-            # Ensure proper ID format
-            if not author_id.startswith('A'):
-                author_id = f'A{author_id}'
+        # Ensure proper ID format
+        if not author_id.startswith('A'):
+            author_id = f'A{author_id}'
 
-            # Build filter
-            filters = [f'author.id:{author_id}']
-            if date_from:
-                filters.append(f'from_publication_date:{date_from}')
-            if date_to:
-                filters.append(f'to_publication_date:{date_to}')
+        # Build filter
+        filters = [f'author.id:{author_id}']
+        if date_from:
+            filters.append(f'from_publication_date:{date_from}')
+        if date_to:
+            filters.append(f'to_publication_date:{date_to}')
 
-            params = {
-                'filter': ','.join(filters),
-                'per_page': min(max_results, 200),
-                'sort': 'cited_by_count:desc',
-                'mailto': self.USER_EMAIL,
-                'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,cited_by_count,topics'
-            }
+        params = {
+            'filter': ','.join(filters),
+            'per_page': min(max_results, 200),
+            'sort': 'cited_by_count:desc',
+            'mailto': self.USER_EMAIL,
+            'select': 'id,title,authorships,abstract_inverted_index,doi,publication_date,open_access,primary_location,cited_by_count,topics'
+        }
 
-            response = self.session.get(f'{self.BASE_URL}/works', params=params)
-            response.raise_for_status()
-            data = response.json()
-
-            papers = []
-            for item in data.get('results', []):
-                paper = self._parse_work(item)
-                if paper:
-                    papers.append(paper)
-
-            return papers[:max_results]
-
-        except Exception as e:
-            logger.error(f"Error fetching papers for author {author_id}: {e}")
-            return []
+        return self._parse_results(self._get('/works', params))[:max_results]
 
 
 if __name__ == "__main__":

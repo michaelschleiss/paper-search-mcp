@@ -4,6 +4,7 @@ from datetime import datetime
 import requests
 import time
 import random
+from ..errors import SourceError, parse_items, parse_json, request, require
 from ..paper import Paper
 import logging
 
@@ -49,70 +50,54 @@ class CrossRefSearcher(PaperSource):
 
         Returns:
             List of Paper objects
+
+        Raises:
+            SourceError: If CrossRef could not be queried
         """
+        params = {
+            'query': query,
+            'rows': min(max_results, 1000),  # CrossRef API max is 1000
+            'sort': 'relevance',
+            'order': 'desc'
+        }
+
+        # Build date filter
+        date_filters = []
+        if date_from:
+            date_filters.append(f'from-pub-date:{date_from}')
+        if date_to:
+            date_filters.append(f'until-pub-date:{date_to}')
+
+        # Add any additional filters from kwargs
+        if 'filter' in kwargs:
+            if date_filters:
+                params['filter'] = kwargs['filter'] + ',' + ','.join(date_filters)
+            else:
+                params['filter'] = kwargs['filter']
+        elif date_filters:
+            params['filter'] = ','.join(date_filters)
+        if 'sort' in kwargs:
+            params['sort'] = kwargs['sort']
+        if 'order' in kwargs:
+            params['order'] = kwargs['order']
+            
+        # Add polite pool parameter
+        params['mailto'] = 'paper-search@example.org'
+        
+        url = f"{self.BASE_URL}/works"
         try:
-            params = {
-                'query': query,
-                'rows': min(max_results, 1000),  # CrossRef API max is 1000
-                'sort': 'relevance',
-                'order': 'desc'
-            }
+            response = request('CrossRef', self.session.get, url, params=params)
+        except SourceError as e:
+            if e.status != 429:
+                raise
+            # Rate limited - wait and retry once
+            logger.warning("Rate limited by CrossRef API, waiting 2 seconds...")
+            time.sleep(2)
+            response = request('CrossRef', self.session.get, url, params=params)
 
-            # Build date filter
-            date_filters = []
-            if date_from:
-                date_filters.append(f'from-pub-date:{date_from}')
-            if date_to:
-                date_filters.append(f'until-pub-date:{date_to}')
-
-            # Add any additional filters from kwargs
-            if 'filter' in kwargs:
-                if date_filters:
-                    params['filter'] = kwargs['filter'] + ',' + ','.join(date_filters)
-                else:
-                    params['filter'] = kwargs['filter']
-            elif date_filters:
-                params['filter'] = ','.join(date_filters)
-            if 'sort' in kwargs:
-                params['sort'] = kwargs['sort']
-            if 'order' in kwargs:
-                params['order'] = kwargs['order']
-                
-            # Add polite pool parameter
-            params['mailto'] = 'paper-search@example.org'
-            
-            url = f"{self.BASE_URL}/works"
-            response = self.session.get(url, params=params, timeout=30)
-            
-            if response.status_code == 429:
-                # Rate limited - wait and retry once
-                logger.warning("Rate limited by CrossRef API, waiting 2 seconds...")
-                time.sleep(2)
-                response = self.session.get(url, params=params, timeout=30)
-            
-            response.raise_for_status()
-            data = response.json()
-            
-            papers = []
-            items = data.get('message', {}).get('items', [])
-            
-            for item in items:
-                try:
-                    paper = self._parse_crossref_item(item)
-                    if paper:
-                        papers.append(paper)
-                except Exception as e:
-                    logger.warning(f"Error parsing CrossRef item: {e}")
-                    continue
-                    
-            return papers
-            
-        except requests.RequestException as e:
-            logger.error(f"Error searching CrossRef: {e}")
-            return []
-        except Exception as e:
-            logger.error(f"Unexpected error in CrossRef search: {e}")
-            return []
+        message = require('CrossRef', parse_json('CrossRef', response), 'message')
+        items = require('CrossRef', message, 'items')
+        return parse_items('CrossRef', items, self._parse_crossref_item)
     
     def _parse_crossref_item(self, item: Dict[str, Any]) -> Optional[Paper]:
         """Parse a CrossRef API item into a Paper object."""
@@ -294,28 +279,18 @@ class CrossRefSearcher(PaperSource):
         Returns:
             Paper object if found, None otherwise
         """
-        try:
-            url = f"{self.BASE_URL}/works/{doi}"
-            params = {'mailto': 'paper-search@example.org'}
-            
-            response = self.session.get(url, params=params, timeout=30)
-            
-            if response.status_code == 404:
-                logger.warning(f"DOI not found in CrossRef: {doi}")
-                return None
-                
-            response.raise_for_status()
-            data = response.json()
-            
-            item = data.get('message', {})
-            return self._parse_crossref_item(item)
-            
-        except requests.RequestException as e:
-            logger.error(f"Error fetching DOI {doi} from CrossRef: {e}")
+        url = f"{self.BASE_URL}/works/{doi}"
+        params = {'mailto': 'paper-search@example.org'}
+
+        response = request(
+            'CrossRef', self.session.get, url, params=params, allow_404=True
+        )
+        if response is None:
+            logger.warning(f"DOI not found in CrossRef: {doi}")
             return None
-        except Exception as e:
-            logger.error(f"Unexpected error fetching DOI {doi}: {e}")
-            return None
+
+        item = require('CrossRef', parse_json('CrossRef', response), 'message')
+        return parse_items('CrossRef', [item], self._parse_crossref_item)[0]
 
 if __name__ == "__main__":
     # Test CrossRefSearcher functionality

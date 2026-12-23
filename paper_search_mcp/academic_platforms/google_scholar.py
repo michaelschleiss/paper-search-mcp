@@ -4,6 +4,8 @@ import requests
 from bs4 import BeautifulSoup
 import time
 import random
+from urllib.parse import urlparse
+from ..errors import SourceError, parse_items, request
 from ..paper import Paper
 import logging
 
@@ -134,6 +136,29 @@ class GoogleScholarSearcher(PaperSource):
             logger.warning(f"Failed to parse paper: {e}")
             return None
 
+    def _fetch_results(self, params: dict) -> list:
+        """Fetch one result page and return its result elements.
+
+        Google Scholar answers blocked clients with HTTP 200 and a verification
+        or CAPTCHA page, which must not be mistaken for an empty result.
+        """
+        response = request(
+            'Google Scholar', self.session.get, self.SCHOLAR_URL, params=params
+        )
+        soup = BeautifulSoup(response.text, 'html.parser')
+        results = soup.find_all('div', class_='gs_ri')
+        if results:
+            return results
+        # A real result page, even an empty one, has the results container
+        if (urlparse(response.url).path != '/scholar'
+                or soup.find(id='gs_captcha_ccl')
+                or not soup.find(id='gs_res_ccl')):
+            raise SourceError(
+                'Google Scholar',
+                'blocked: got a verification, CAPTCHA or unrecognised page instead of results'
+            )
+        return []
+
     def search(self, query: str, max_results: int = 10, date_from: str = None, date_to: str = None) -> List[Paper]:
         """
         Search Google Scholar with custom parameters
@@ -143,6 +168,10 @@ class GoogleScholarSearcher(PaperSource):
             max_results: Maximum number of papers to return
             date_from: Start date in YYYY-MM-DD format (only year is used)
             date_to: End date in YYYY-MM-DD format (only year is used)
+
+        Raises:
+            SourceError: If the first result page could not be fetched. A failure
+                on a later page returns the papers collected so far.
         """
         papers = []
         start = 0
@@ -175,32 +204,19 @@ class GoogleScholarSearcher(PaperSource):
 
                 # Make request with random delay
                 time.sleep(random.uniform(1.0, 3.0))
-                response = self.session.get(self.SCHOLAR_URL, params=params)
-                
-                if response.status_code != 200:
-                    logger.error(f"Search failed with status {response.status_code}")
-                    break
-
-                # Parse results
-                soup = BeautifulSoup(response.text, 'html.parser')
-                results = soup.find_all('div', class_='gs_ri')
-
+                results = self._fetch_results(params)
                 if not results:
                     break
 
-                # Process each result
-                for item in results:
-                    if len(papers) >= max_results:
-                        break
-                        
-                    paper = self._parse_paper(item)
-                    if paper:
-                        papers.append(paper)
-
+                papers.extend(
+                    parse_items('Google Scholar', results, self._parse_paper)
+                )
                 start += results_per_page
 
-            except Exception as e:
-                logger.error(f"Search error: {e}")
+            except SourceError as e:
+                if not papers:
+                    raise
+                logger.warning(f"Returning partial results: {e}")
                 break
 
         return papers[:max_results]

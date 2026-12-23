@@ -3,9 +3,44 @@ from typing import List
 from datetime import datetime
 import requests
 import feedparser
+import logging
+import re
+from ..errors import SourceError, parse_items, request
 from ..paper import Paper
 from PyPDF2 import PdfReader
 import os
+
+logger = logging.getLogger(__name__)
+
+# Field prefixes and operators that mark a query as written in arXiv syntax
+_ARXIV_SYNTAX = re.compile(r'\b(?:ti|au|abs|co|jr|cat|rn|id|all):|\b(?:AND|ANDNOT|OR)\b')
+# Words arXiv's index does not contain: requiring one of them matches nothing
+_STOPWORDS = frozenset(
+    'a an and are as at be but by for if in into is it no not of on or such that '
+    'the their then there these they this to was will with'.split()
+)
+
+
+def build_query(query: str) -> str:
+    """Turn a free-text query into an arXiv search_query.
+
+    arXiv joins bare words with OR, so each word is required explicitly with AND.
+    Double-quoted phrases stay phrases, and queries already written in arXiv
+    syntax are passed through unchanged.
+    """
+    if _ARXIV_SYNTAX.search(query):
+        return query
+    terms = []
+    for phrase, words in re.findall(r'"([^"]*)"|([^\s"]+)', query):
+        if phrase.strip():
+            terms.append(f'all:"{phrase.strip()}"')
+        for word in re.sub(r'[():]', ' ', words).split():
+            word = word.strip(',.;?!')
+            if word and word.lower() not in _STOPWORDS:
+                terms.append(f'all:{word}')
+    # A query of stopwords only is searched as it is
+    return ' AND '.join(terms) or f'all:"{query.strip()}"'
+
 
 class PaperSource:
     """Abstract base class for paper sources"""
@@ -20,67 +55,70 @@ class PaperSource:
 
 class ArxivSearcher(PaperSource):
     """Searcher for arXiv papers"""
-    BASE_URL = "http://export.arxiv.org/api/query"
+    BASE_URL = "https://export.arxiv.org/api/query"
 
     def search(self, query: str, max_results: int = 10,
                date_from: str = None, date_to: str = None) -> List[Paper]:
-        """Search arXiv papers.
+        """Search arXiv papers, most relevant first.
 
         Args:
-            query: Search query string
+            query: Search query string (free text or arXiv query syntax)
             max_results: Maximum number of results
             date_from: Start date in YYYY-MM-DD format (optional)
             date_to: End date in YYYY-MM-DD format (optional)
+
+        Raises:
+            SourceError: If arXiv could not be queried
         """
-        # Build query with date filter if specified
-        # Format: submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM]
-        # Note: Must use field prefix (all:, ti:, abs:) with date filter
-        search_query = query
+        if not query.strip():
+            return []
+        search_query = build_query(query)
         if date_from or date_to:
+            # Format: submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM]
             start = date_from.replace('-', '') + '0000' if date_from else '190001010000'
             end = date_to.replace('-', '') + '2359' if date_to else '209912312359'
-            # Wrap query in all: if not already using a field prefix
-            if not any(query.startswith(p) for p in ['ti:', 'abs:', 'au:', 'cat:', 'all:']):
-                search_query = f'all:"{query}" AND submittedDate:[{start} TO {end}]'
-            else:
-                search_query = f'{query} AND submittedDate:[{start} TO {end}]'
+            search_query = f'({search_query}) AND submittedDate:[{start} TO {end}]'
 
         params = {
             'search_query': search_query,
             'max_results': max_results,
-            'sortBy': 'submittedDate',
+            'sortBy': 'relevance',
             'sortOrder': 'descending'
         }
-        response = requests.get(self.BASE_URL, params=params)
+        response = request('arXiv', requests.get, self.BASE_URL, params=params)
         feed = feedparser.parse(response.content)
-        papers = []
+        # A genuine empty result is still an Atom feed
+        if not feed.get('version'):
+            raise SourceError('arXiv', 'could not parse response (not an Atom feed)')
+        # Errors are returned as a feed with a single entry describing them
         for entry in feed.entries:
-            try:
-                authors = [author.name for author in entry.authors]
-                published = datetime.strptime(entry.published, '%Y-%m-%dT%H:%M:%SZ')
-                updated = datetime.strptime(entry.updated, '%Y-%m-%dT%H:%M:%SZ')
-                pdf_url = next((link.href for link in entry.links if link.type == 'application/pdf'), '')
-                papers.append(Paper(
-                    paper_id=entry.id.split('/')[-1],
-                    title=entry.title,
-                    authors=authors,
-                    abstract=entry.summary,
-                    url=entry.id,
-                    pdf_url=pdf_url,
-                    published_date=published,
-                    updated_date=updated,
-                    source='arxiv',
-                    categories=[tag.term for tag in entry.tags],
-                    keywords=[],
-                    doi=entry.get('doi', '')
-                ))
-            except Exception as e:
-                print(f"Error parsing arXiv entry: {e}")
-        return papers
+            if '/api/errors' in entry.get('id', ''):
+                raise SourceError('arXiv', entry.get('summary', 'query error'))
+        return parse_items('arXiv', feed.entries, self._parse_entry)
+
+    def _parse_entry(self, entry) -> Paper:
+        authors = [author.name for author in entry.authors]
+        published = datetime.strptime(entry.published, '%Y-%m-%dT%H:%M:%SZ')
+        updated = datetime.strptime(entry.updated, '%Y-%m-%dT%H:%M:%SZ')
+        pdf_url = next((link.href for link in entry.links if link.type == 'application/pdf'), '')
+        return Paper(
+            paper_id=entry.id.split('/')[-1],
+            title=entry.title,
+            authors=authors,
+            abstract=entry.summary,
+            url=entry.id,
+            pdf_url=pdf_url,
+            published_date=published,
+            updated_date=updated,
+            source='arxiv',
+            categories=[tag.term for tag in entry.tags],
+            keywords=[],
+            doi=entry.get('doi', '')
+        )
 
     def download_pdf(self, paper_id: str, save_path: str) -> str:
         pdf_url = f"https://arxiv.org/pdf/{paper_id}.pdf"
-        response = requests.get(pdf_url)
+        response = request('arXiv', requests.get, pdf_url, timeout=60)
         os.makedirs(save_path, exist_ok=True)
         output_file = f"{save_path}/{paper_id}.pdf"
         with open(output_file, 'wb') as f:
