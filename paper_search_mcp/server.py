@@ -228,7 +228,86 @@ async def search_semantic(
         query, year=year, max_results=max_results,
         date_from=date_from, date_to=date_to
     )
-    return [p.to_dict(abstract_limit=abstract_limit) for p in papers] if papers else []
+    return [_semantic_dict(p, abstract_limit) for p in papers] if papers else []
+
+
+def _semantic_dict(paper: Paper, abstract_limit: int) -> Dict:
+    """Paper dictionary including the Semantic Scholar specific fields."""
+    return {**paper.to_dict(abstract_limit=abstract_limit), **paper.extra}
+
+
+def _semantic_page(page, abstract_limit: int) -> Dict:
+    """Format a page of citations or references."""
+    papers, next_offset, capped = page
+    result = {
+        'results': [_semantic_dict(p, abstract_limit) for p in papers],
+        'next_offset': next_offset,
+    }
+    if capped:
+        result['note'] = (
+            'More results exist, but Semantic Scholar only serves the first 9999. '
+            'For citations, narrow the list with the year argument.'
+        )
+    return result
+
+
+@mcp.tool()
+async def get_semantic_paper(paper_id: str, abstract_limit: int = 200) -> Dict:
+    """Look up one paper on Semantic Scholar.
+
+    Args:
+        paper_id: Semantic Scholar ID, or a prefixed ID such as 'ARXIV:2106.15928',
+            'DOI:10.18653/v1/N18-3011', 'CorpusId:215416146' or 'URL:<url>'.
+        abstract_limit: Max chars for abstract (0=omit, -1=full, default: 200).
+    Returns:
+        Paper metadata, including the citation and reference counts, or an empty
+        dict if the paper is unknown.
+    """
+    paper = semantic_searcher.get_paper_details(paper_id)
+    return _semantic_dict(paper, abstract_limit) if paper else {}
+
+
+@mcp.tool()
+async def get_semantic_citations(
+    paper_id: str, max_results: int = 100, offset: int = 0,
+    year: Optional[str] = None, abstract_limit: int = 200
+) -> Dict:
+    """Get papers that cite a paper (incoming citations) from Semantic Scholar.
+
+    Args:
+        paper_id: Semantic Scholar ID or prefixed ID ('ARXIV:...', 'DOI:...').
+        max_results: Maximum number of citing papers to return (default: 100).
+        offset: Results to skip; pass the previous next_offset to continue.
+        year: Filter by publication year or date (e.g., '2024', '2024:',
+            '2023-06-01:2024-06-30').
+        abstract_limit: Max chars for abstract (0=omit, -1=full, default: 200).
+    Returns:
+        {'results': [...], 'next_offset': int or null}. Each result has the paper
+        metadata plus 'contexts' (citing sentences), 'intents' and
+        'is_influential'. A non-null next_offset means there are more results.
+    """
+    page = semantic_searcher.get_citations(paper_id, max_results, offset, year)
+    return _semantic_page(page, abstract_limit)
+
+
+@mcp.tool()
+async def get_semantic_references(
+    paper_id: str, max_results: int = 100, offset: int = 0, abstract_limit: int = 200
+) -> Dict:
+    """Get papers that a paper cites (its bibliography) from Semantic Scholar.
+
+    Args:
+        paper_id: Semantic Scholar ID or prefixed ID ('ARXIV:...', 'DOI:...').
+        max_results: Maximum number of references to return (default: 100).
+        offset: Results to skip; pass the previous next_offset to continue.
+        abstract_limit: Max chars for abstract (0=omit, -1=full, default: 200).
+    Returns:
+        {'results': [...], 'next_offset': int or null}. Each result has the paper
+        metadata plus 'contexts' (citing sentences), 'intents' and
+        'is_influential'. A non-null next_offset means there are more results.
+    """
+    page = semantic_searcher.get_references(paper_id, max_results, offset)
+    return _semantic_page(page, abstract_limit)
 
 
 @mcp.tool()

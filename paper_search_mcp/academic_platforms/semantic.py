@@ -1,9 +1,9 @@
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+from urllib.parse import quote
 import requests
-from bs4 import BeautifulSoup
+import threading
 import time
-import random
 from ..errors import SourceError, parse_items, parse_json, request, require
 from ..paper import Paper
 import logging
@@ -30,30 +30,56 @@ class PaperSource:
 class SemanticSearcher(PaperSource):
     """Semantic Scholar paper search implementation"""
 
-    SEMANTIC_SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
     SEMANTIC_BASE_URL = "https://api.semanticscholar.org/graph/v1"
-    BROWSERS = [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
-    ]
+    USER_AGENT = "paper-search-mcp/0.1"
+
+    # An API key allows 1 request per second across all endpoints
+    MIN_INTERVAL = 1.1
+    # The API also answers 429 to correctly spaced requests, sometimes several
+    # times in a row, so retry often and keep the waits short: 2, 4, then 8 seconds
+    MAX_ATTEMPTS = 8
+    MAX_RETRY_DELAY = 8
+    RETRY_STATUSES = (429, 502, 503, 504)
+
+    # Page sizes and result windows (offset + limit must stay below the window)
+    SEARCH_PAGE = 100
+    SEARCH_WINDOW = 1000
+    LINK_PAGE = 1000
+    LINK_WINDOW = 10000
+
+    PAPER_FIELDS = (
+        "title,abstract,year,venue,citationCount,influentialCitationCount,"
+        "referenceCount,authors,url,publicationDate,externalIds,fieldsOfStudy,"
+        "openAccessPdf"
+    )
+
+    # Shared by all instances: the rate limit applies to the key, not the object
+    _throttle_lock = threading.Lock()
+    _next_request_at = 0.0
 
     def __init__(self):
         self._setup_session()
 
     def _setup_session(self):
-        """Initialize session with random user agent"""
+        """Initialize the API session"""
         self.session = requests.Session()
         self.session.headers.update(
-            {
-                "User-Agent": random.choice(self.BROWSERS),
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.9",
-            }
+            {"User-Agent": self.USER_AGENT, "Accept": "application/json"}
         )
 
-    def _parse_date(self, date_str: str) -> Optional[datetime]:
+    @classmethod
+    def throttle(cls):
+        """Wait until the next API request is allowed."""
+        with cls._throttle_lock:
+            wait = SemanticSearcher._next_request_at - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            SemanticSearcher._next_request_at = time.monotonic() + cls.MIN_INTERVAL
+
+    def _parse_date(self, date_str: Optional[str]) -> Optional[datetime]:
         """Parse date from Semantic Scholar format (e.g., '2025-06-02')"""
+        if not date_str:
+            return None
         try:
             return datetime.strptime(date_str.strip(), "%Y-%m-%d")
         except ValueError:
@@ -99,13 +125,17 @@ class SemanticSearcher(PaperSource):
         return ""
 
     def _parse_paper(self, item) -> Optional[Paper]:
-        """Parse single paper entry from Semantic Scholar HTML and optionally fetch detailed info"""
+        """Parse a single paper object from the Semantic Scholar API.
+
+        Any field may be missing or null, in particular publicationDate, and
+        cited papers that Semantic Scholar could not resolve have no paperId.
+        """
         try:
-            authors = [author['name'] for author in item.get('authors', [])]
-            
+            authors = [author['name'] for author in item.get('authors') or []]
+
             # Parse the publication date
-            published_date = self._parse_date(item.get('publicationDate', ''))
-            
+            published_date = self._parse_date(item.get('publicationDate'))
+
             # Safely get PDF URL - 支持从 disclaimer 中提取
             pdf_url = ""
             if item.get('openAccessPdf'):
@@ -116,29 +146,29 @@ class SemanticSearcher(PaperSource):
                 # 如果 URL 为空但有 disclaimer，尝试从 disclaimer 中提取
                 elif open_access_pdf.get('disclaimer'):
                     pdf_url = self._extract_url_from_disclaimer(open_access_pdf['disclaimer'])
-            
-            # Safely get DOI
-            doi = ""
-            if item.get('externalIds') and item['externalIds'].get('DOI'):
-                doi = item['externalIds']['DOI']
-            
-            # Safely get categories
-            categories = item.get('fieldsOfStudy', [])
-            if not categories:
-                categories = []
-            
+
+            external_ids = item.get('externalIds') or {}
+            extra = {
+                'year': item.get('year'),
+                'venue': item.get('venue'),
+                'arxiv_id': external_ids.get('ArXiv'),
+                'reference_count': item.get('referenceCount'),
+                'influential_citations': item.get('influentialCitationCount'),
+            }
+
             return Paper(
-                paper_id=item['paperId'],
-                title=item['title'],
+                paper_id=item.get('paperId') or "",
+                title=item['title'] or "",
                 authors=authors,
-                abstract=item.get('abstract', ''),
-                url=item.get('url', ''),
+                abstract=item.get('abstract') or "",
+                url=item.get('url') or "",
                 pdf_url=pdf_url,
                 published_date=published_date,
                 source="semantic",
-                categories=categories,
-                doi=doi,
-                citations=item.get('citationCount', 0),
+                categories=item.get('fieldsOfStudy') or [],
+                doi=external_ids.get('DOI') or "",
+                citations=item.get('citationCount') or 0,
+                extra={k: v for k, v in extra.items() if v not in (None, "")},
             )
 
         except Exception as e:
@@ -161,30 +191,29 @@ class SemanticSearcher(PaperSource):
         """
         Make a request to the Semantic Scholar API with optional API key.
 
-        Rate limited requests are retried with exponential backoff.
+        Requests are spaced to respect the rate limit. Rate limited requests and
+        gateway errors are retried with exponential backoff.
 
         Raises:
             SourceError: If the request fails
         """
-        max_retries = 3
-        retry_delay = 2  # seconds
-
         api_key = self.get_api_key()
         headers = {"x-api-key": api_key} if api_key else {}
         hint = "" if api_key else "set SEMANTIC_SCHOLAR_API_KEY to use an API key"
 
-        for attempt in range(max_retries):
+        for attempt in range(self.MAX_ATTEMPTS):
+            self.throttle()
             try:
                 return request(
                     "Semantic Scholar", self.session.get,
                     f"{self.SEMANTIC_BASE_URL}/{path}",
-                    params=params, headers=headers, hint=hint,
+                    params=params, headers=headers, hint=hint, timeout=60,
                 )
             except SourceError as e:
-                if e.status != 429 or attempt == max_retries - 1:
+                if e.status not in self.RETRY_STATUSES or attempt == self.MAX_ATTEMPTS - 1:
                     raise
-                wait_time = retry_delay * (2 ** attempt)
-                logger.warning(f"Rate limited (429). Waiting {wait_time} seconds before retry {attempt + 1}/{max_retries}")
+                wait_time = min(2 ** (attempt + 1), self.MAX_RETRY_DELAY)
+                logger.warning(f"HTTP {e.status}. Waiting {wait_time} seconds before retry {attempt + 1}/{self.MAX_ATTEMPTS - 1}")
                 time.sleep(wait_time)
 
     def search(self, query: str, year: Optional[str] = None, max_results: int = 10,
@@ -201,7 +230,8 @@ class SemanticSearcher(PaperSource):
             - Until year: "-2015"
             date_from: Start date in YYYY-MM-DD format (optional, overrides year)
             date_to: End date in YYYY-MM-DD format (optional, overrides year)
-            max_results: Maximum number of results to return
+            max_results: Maximum number of results to return (the API's
+                relevance search stops at 999)
 
         Returns:
             List[Paper]: List of paper objects
@@ -212,13 +242,8 @@ class SemanticSearcher(PaperSource):
         if not query.strip():
             return []
 
-        fields = ["title", "abstract", "year", "citationCount", "authors", "url","publicationDate","externalIds","fieldsOfStudy"]
         # Construct search parameters
-        params = {
-            "query": query,
-            "limit": max_results,
-            "fields": ",".join(fields),
-        }
+        params = {"query": query, "fields": self.PAPER_FIELDS}
         # Date filtering: date_from/date_to take precedence over year
         if date_from or date_to:
             start = date_from if date_from else ""
@@ -227,12 +252,91 @@ class SemanticSearcher(PaperSource):
         elif year:
             params["year"] = year
 
-        data = parse_json("Semantic Scholar", self.request_api("paper/search", params))
-        # The API omits "data" when nothing matches
-        if data.get("total") == 0:
-            return []
-        results = require("Semantic Scholar", data, "data")
-        return parse_items("Semantic Scholar", results[:max_results], self._parse_paper)
+        wanted = min(max_results, self.SEARCH_WINDOW - 1)
+        papers: List[Paper] = []
+        offset = 0
+        while offset is not None and offset < wanted:
+            page = {**params, "offset": offset, "limit": min(self.SEARCH_PAGE, wanted - offset)}
+            data = parse_json("Semantic Scholar", self.request_api("paper/search", page))
+            # The API omits "data" when nothing matches
+            if data.get("total") == 0:
+                break
+            results = require("Semantic Scholar", data, "data")
+            papers += parse_items("Semantic Scholar", results, self._parse_paper)
+            offset = data.get("next")
+        return papers[:max_results]
+
+    def get_citations(self, paper_id: str, max_results: int = 100, offset: int = 0,
+                      year: Optional[str] = None) -> Tuple[List[Paper], Optional[int], bool]:
+        """
+        Get papers that cite a paper.
+
+        Args:
+            paper_id: Paper identifier (see get_paper_details)
+            max_results: Maximum number of citing papers to return
+            offset: Number of results to skip
+            year: Filter the citing papers by publication date or year
+                (e.g. "2024", "2024:", "2023-06-01:2024-06-30")
+
+        Returns:
+            (papers, next_offset, capped). Each paper's ``extra`` holds
+            ``contexts``, ``intents`` and ``is_influential``. next_offset is
+            None when there is nothing more to fetch; capped is True when more
+            results exist than the API lets a caller page through.
+
+        Raises:
+            SourceError: If Semantic Scholar could not be queried
+        """
+        params = {"publicationDateOrYear": year} if year else {}
+        return self._get_links(paper_id, "citations", "citingPaper", params, max_results, offset)
+
+    def get_references(self, paper_id: str, max_results: int = 100,
+                       offset: int = 0) -> Tuple[List[Paper], Optional[int], bool]:
+        """
+        Get papers that a paper cites. Arguments and result as get_citations.
+
+        Raises:
+            SourceError: If Semantic Scholar could not be queried
+        """
+        return self._get_links(paper_id, "references", "citedPaper", {}, max_results, offset)
+
+    def _get_links(self, paper_id: str, endpoint: str, paper_key: str, params: Dict,
+                   max_results: int, offset: int) -> Tuple[List[Paper], Optional[int], bool]:
+        """Page through the citations or references of a paper."""
+
+        def parse(link):
+            paper = self._parse_paper(link[paper_key])
+            if paper:
+                paper.extra.update(
+                    contexts=link.get("contexts") or [],
+                    intents=link.get("intents") or [],
+                    is_influential=bool(link.get("isInfluential")),
+                )
+            return paper
+
+        fields = f"contexts,intents,isInfluential,{self.PAPER_FIELDS}"
+        path = f"paper/{self._quote_id(paper_id)}/{endpoint}"
+        papers: List[Paper] = []
+        seen = 0
+        while offset is not None and seen < max_results:
+            limit = min(self.LINK_PAGE, max_results - seen, self.LINK_WINDOW - 1 - offset)
+            if limit <= 0:
+                return papers, None, True
+            page = {**params, "fields": fields, "offset": offset, "limit": limit}
+            data = parse_json("Semantic Scholar", self.request_api(path, page))
+            links = require("Semantic Scholar", data, "data")
+            if links is None:
+                # Some publishers do not let Semantic Scholar share these lists
+                raise SourceError("Semantic Scholar", f"{endpoint} of this paper are not available")
+            papers += parse_items("Semantic Scholar", links, parse)
+            seen += len(links)
+            offset = data.get("next")
+        return papers, offset, False
+
+    @staticmethod
+    def _quote_id(paper_id: str) -> str:
+        """Escape a paper ID for the URL path (DOIs may contain '#' or '?')."""
+        return quote(paper_id, safe=":/")
 
     def download_pdf(self, paper_id: str, save_path: str) -> str:
         """
@@ -359,13 +463,10 @@ class SemanticSearcher(PaperSource):
         Raises:
             SourceError: If Semantic Scholar could not be queried
         """
-        fields = ["title", "abstract", "year", "citationCount", "authors", "url","publicationDate","externalIds","fieldsOfStudy"]
-        params = {
-            "fields": ",".join(fields),
-        }
+        params = {"fields": self.PAPER_FIELDS}
 
         try:
-            response = self.request_api(f"paper/{paper_id}", params)
+            response = self.request_api(f"paper/{self._quote_id(paper_id)}", params)
         except SourceError as e:
             if e.status == 404:
                 return None

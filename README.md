@@ -37,6 +37,7 @@ A Model Context Protocol (MCP) server for searching and downloading academic pap
 - **Date Filtering**: All sources support `date_from` and `date_to` parameters (YYYY-MM-DD format) to filter papers by publication date.
 - **Citation Counts**: OpenAlex, Semantic Scholar, CrossRef, and Google Scholar include citation counts in search results.
 - **Citation Graph**: OpenAlex tools to explore references (papers a work cites) and citations (papers citing a work), sorted by impact.
+- **Semantic Scholar**: `get_semantic_paper`, `get_semantic_citations` and `get_semantic_references`, with citation contexts, intents and the influential flag. Results are paged: pass `next_offset` back as `offset`. Requests are spaced to the API key's limit of 1 per second.
 - **Open Access PDFs**: OpenAlex includes PDF URLs for open access papers.
 - **Token-Optimized Output**: Configurable `abstract_limit` parameter to control abstract length (default: 200 chars, use -1 for full, 0 to omit).
 - **Standardized Output**: Papers are returned in a consistent, compact dictionary format via the `Paper` class.
