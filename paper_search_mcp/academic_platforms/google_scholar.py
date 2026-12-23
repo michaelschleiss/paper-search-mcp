@@ -273,9 +273,9 @@ class GoogleScholarSearcher(PaperSource):
     # Advice shown when Google serves a challenge that nothing here can clear.
     _BLOCK_HINT = (
         "Google gates searches behind a JavaScript/CAPTCHA challenge served on "
-        "IP reputation. Install the browser engine to solve it "
-        "(pip install 'paper-search-mcp[browser]', with Google Chrome), and/or "
-        "route through a residential proxy via GOOGLE_SCHOLAR_PROXY"
+        "IP reputation. The bundled stealth browser engine clears it best from "
+        "a residential connection with Google Chrome installed; from a "
+        "datacenter IP, route through a residential proxy via GOOGLE_SCHOLAR_PROXY"
     )
 
     def _build_params(self, query: str, start: int,

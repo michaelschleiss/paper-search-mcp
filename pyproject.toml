@@ -21,13 +21,13 @@ dependencies = [
     "beautifulsoup4>=4.12.0",
     "lxml>=4.9.0", # Better HTML parser for BeautifulSoup
     "httpx[socks]>=0.28.1",
+    # Stealth browser engine for Google Scholar: drives the user's installed
+    # Chrome to clear Google's JavaScript/CAPTCHA challenge. Required because
+    # Scholar blocks plain HTTP requests by IP reputation. Uses the system
+    # Chrome (channel="chrome"); run `playwright install chromium` only if
+    # Google Chrome is not installed.
+    "playwright>=1.40",
 ]
-
-[project.optional-dependencies]
-# Stealth browser engine for Google Scholar (drives the user's installed
-# Chrome to clear Google's JavaScript/CAPTCHA challenge). Run
-# `playwright install chromium` if Google Chrome is not installed.
-browser = ["playwright>=1.40"]
 
 [project.scripts]
 paper-search-mcp = "paper_search_mcp.server:main"

@@ -86,11 +86,11 @@ the searcher works in two stages:
    you can solve it** — the search then continues, and the solved session is
    saved to a dedicated Chrome profile and reused by later searches.
 
-Install the browser engine (uses your installed Google Chrome):
+The stealth browser engine (Playwright) installs automatically with this
+package and drives your installed Google Chrome. If Chrome is not installed,
+download a Chromium for Playwright to use:
 
 ```bash
-pip install 'paper-search-mcp[browser]'
-# or, if Chrome is not installed:
 playwright install chromium
 ```
 
